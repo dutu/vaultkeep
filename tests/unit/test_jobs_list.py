@@ -12,7 +12,7 @@ from vaultkeep.config.identity import JobIdentity
 from vaultkeep.errors import TimerError
 from vaultkeep.schedule import TimerManager
 from vaultkeep.trigger.models import InstanceState, utc_now
-from vaultkeep.trigger.service import InstalledService
+from vaultkeep.trigger.service import InstalledService, service_name
 from vaultkeep.trigger.state import StateStore
 
 
@@ -103,14 +103,32 @@ def test_jobs_list_scope_and_timer_selections(
     assert main([*args, "jobs", "list", "--verbose"]) == 15
     result = capsys.readouterr()
     lines = result.out.splitlines()
-    assert lines[2].split() == ["Job", "Automation", "Automation", "state", "Backup", "Next", "run"]
-    assert next(line for line in lines if line.startswith("manual")).split()[1:4] == [
+    assert lines[2].split() == [
+        "Job",
+        "Automation",
+        "Automation",
+        "state",
+        "Health",
+        "Backup",
+        "Next",
+        "run",
+    ]
+    assert next(line for line in lines if line.startswith("manual")).split()[1:5] == [
         "Manual",
+        "—",
         "—",
         "IDLE",
     ]
     assert "NEEDS PARAMETERS" in result.out and "Invalid configuration" in result.out
-    assert "NOT INSTALLED" in next(line for line in lines if line.startswith("uninstalled"))
+    assert next(line for line in lines if line.startswith("uninstalled")).split() == [
+        "uninstalled",
+        "Schedule",
+        "NOT",
+        "INSTALLED",
+        "—",
+        "IDLE",
+        "—",
+    ]
     assert "outside" not in result.out and "ignored" not in result.out
     row_a = next(index - 1 for index, line in enumerate(lines) if "--param repo=nas-a" in line)
     assert lines[row_a].startswith("scheduled") and "ACTIVE" in lines[row_a]
@@ -193,10 +211,7 @@ def test_jobs_list_and_status_share_current_trigger_warning(
     )
 
     state = InstanceState(instance_id="app", last_monitor_update=utc_now())
-    for outcome, expected_health, expected_state in (
-        ("outcome_unknown", "WARNING", "WARNING"),
-        ("created", "OK", "ACTIVE"),
-    ):
+    for outcome, expected_health in (("outcome_unknown", "WARNING"), ("created", "OK")):
         state.attempt_summaries.append(
             {"attempt_id": outcome, "request_id": outcome, "outcome": outcome}
         )
@@ -204,11 +219,74 @@ def test_jobs_list_and_status_share_current_trigger_warning(
         assert main(["--user", "--config", str(path), "status", "--json"]) == 0
         assert json.loads(capsys.readouterr().out)["trigger"]["health"] == expected_health
 
-        assert main(["--user", "jobs", "list"]) == 0
+        assert main(["--user", "jobs", "list", "--verbose"]) == 0
         result = capsys.readouterr()
         row = next(line for line in result.out.splitlines() if line.startswith("app"))
-        assert row.split() == ["app", "Trigger", expected_state, "IDLE", "On", "app", "shutdown"]
+        assert row.split() == [
+            "app",
+            "Trigger",
+            "ACTIVE",
+            expected_health,
+            "IDLE",
+            "On",
+            "app",
+            "shutdown",
+        ]
+        assert (
+            "Issue: The latest Trigger backup attempt has an unknown outcome" in result.out
+        ) == (outcome == "outcome_unknown")
         assert result.err == ""
+
+
+@pytest.mark.parametrize("outcome", [None, "created", "outcome_unknown"])
+def test_jobs_list_and_trigger_disable_agree_when_monitor_is_absent(
+    monkeypatch, tmp_path, valid_config, capsys, outcome
+):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    path = TimerManager(user_mode=True).paths.jobs_root / "app.yaml"
+    path.parent.mkdir(parents=True)
+    valid_config["schedule"] = {"enabled": False}
+    valid_config["trigger"] = {"enabled": True}
+    valid_config["application"] = {
+        "name": "electrum",
+        "data_dir": str(tmp_path / "wallet"),
+        "matcher": {"entrypoints": [{"kind": "script", "value": "/opt/electrum/run"}]},
+    }
+    path.write_text(json.dumps(valid_config))
+    unit = service_name(path)
+    store = StateStore(tmp_path / "trigger-state")
+    monkeypatch.setattr("vaultkeep.trigger.status.state_root", lambda _: store.root)
+    monkeypatch.setattr(
+        "vaultkeep.trigger.service._systemctl",
+        lambda *args: f"{unit} disabled\n" if args[0] == "list-unit-files" else "",
+    )
+
+    def inspect(name, *, user_mode):
+        assert name == unit and user_mode
+        return {"LoadState": "not-found", "ActiveState": "inactive", "SubState": "dead"}
+
+    monkeypatch.setattr("vaultkeep.schedule.status.unit_properties", inspect)
+    state = InstanceState(instance_id="app")
+    if outcome is not None:
+        state.attempt_summaries.append(
+            {"attempt_id": "attempt", "request_id": "request", "outcome": outcome}
+        )
+    store.write_instance(state)
+
+    assert main(["--user", "jobs", "list", "--verbose"]) == 0
+    report = capsys.readouterr()
+    row = next(line for line in report.out.splitlines() if line.startswith("app"))
+    health = "WARNING" if outcome == "outcome_unknown" else "—"
+    assert row.split() == ["app", "Trigger", "NOT", "INSTALLED", health, "IDLE", "—"]
+    assert (
+        "Issue: Trigger recovery records exist, but the monitor service is missing." in report.out
+    ) == (health == "WARNING")
+    assert report.err == ""
+
+    assert main(["--user", "--config", str(path), "trigger", "disable"]) == 2
+    assert f"managed monitor service not found: {unit}" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("option", [("--config", "some.yaml"), ("--param", "repo=nas-a")])

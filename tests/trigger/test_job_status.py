@@ -12,6 +12,7 @@ from tests.helpers.trigger import make_request
 from vaultkeep.application import Observation
 from vaultkeep.cli import main
 from vaultkeep.cli.status import collect_status
+from vaultkeep.config.identity import JobIdentity
 from vaultkeep.trigger.config import load_config
 from vaultkeep.trigger.models import (
     AttemptOutcome,
@@ -21,6 +22,7 @@ from vaultkeep.trigger.models import (
     Receipt,
     utc_now,
 )
+from vaultkeep.trigger.service import InstalledService, service_name
 from vaultkeep.trigger.status import _monitor_started_at, _monitor_status
 from vaultkeep.trigger.systemd import UnitState
 
@@ -163,6 +165,11 @@ def test_monitor_health_is_independent_of_backup_status(
     selected_job, monkeypatch, worker, expected
 ):
     path, _, _ = selected_job
+    if worker.load_state == "loaded":
+        installed = InstalledService(
+            service_name(path), JobIdentity(path, "app", {}), "", {}, False
+        )
+        monkeypatch.setattr("vaultkeep.trigger.status.find_service", lambda _: installed)
     monkeypatch.setattr("vaultkeep.trigger.status._monitor_status", lambda _: "stopped")
     monkeypatch.setattr(
         "vaultkeep.trigger.status.RealSystemdController.unit_state", lambda *_: worker

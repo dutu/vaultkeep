@@ -674,17 +674,19 @@ directory. The default locations are `${XDG_CONFIG_HOME:-$HOME/.config}/vaultkee
 for user scope and `/etc/vaultkeep/jobs` for root scope. The command takes no
 `--config` or `--param` options.
 
-The table shows manual jobs, Schedule instances, and Trigger monitors. Automation
-state describes the timer or monitor process. A Trigger with a current health
-warning shows `WARNING` in that column, using the same rules as `status`.
-Backup activity describes the job’s
-local execution state. An active timer may be waiting for its next run, and an
-active Trigger monitor may be waiting for an application to shut down. Use
+The table shows manual jobs, Schedule instances, and Trigger monitors.
+**Automation state** describes whether the timer or monitor is installed and
+operating. **Health** shows warnings separately. Missing automation normally
+shows `NOT INSTALLED` with no health warning. Pending or unresolved Trigger
+recovery records can produce a warning even when the monitor is missing.
+**Backup** describes the job’s current execution activity. **Next run** shows
+the timer’s next scheduled time or an active monitor’s shutdown trigger. Use
 [job status](#check-job-status) to check monitor health, pending work, and backup
 activity before removal.
 
-Each registered timer selection can have its own row. `--verbose` adds the YAML path
-and saved `--param` arguments for each installed selection. A template that needs
+Each registered timer selection can have its own row. `--verbose` adds the YAML path,
+saved `--param` arguments for each installed selection, and issue explanations.
+A template that needs
 parameters without a saved selection shows unknown backup activity. Invalid
 configuration files remain visible. Inspection failures report a warning and exit
 with code 15 while leaving available rows in the table.

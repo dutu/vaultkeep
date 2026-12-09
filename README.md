@@ -265,7 +265,7 @@ Schedule update preserves enablement; Trigger update enables and restarts the mo
    sudo vaultkeep jobs list --verbose
    ```
 
-   The table covers the selected scope’s jobs directory. **Automation state** shows the timer or monitor state, and **Backup** shows whether that job instance is running a backup. See [List jobs](docs/cli.md#list-jobs).
+   The table covers the selected scope’s jobs directory. **Automation state** shows whether the timer or monitor is installed and operating. **Health** flags issues, and **Backup** shows current backup activity. See [List jobs](docs/cli.md#list-jobs).
 
 2. Set `job_config` to the YAML path shown for the job you want to manage. Include any saved `--param KEY=VALUE` options before the command when checking or removing that instance.
 

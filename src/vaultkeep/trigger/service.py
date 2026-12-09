@@ -218,27 +218,28 @@ def find_service(source: Path) -> InstalledService | None:
     matches = []
     for unit in sorted(names):
         path = units_root() / unit
-        if unit != expected:
-            try:
-                if not path.exists() and not path.is_symlink():
-                    values = unit_properties(unit, user_mode=True)
-                    if (
-                        values.get("LoadState") == "not-found"
-                        and values.get("ActiveState") == "inactive"
-                        and values.get("SubState") == "dead"
-                        and not values.get("FragmentPath")
-                    ):
-                        continue
-                    path = Path(values.get("FragmentPath", ""))
+        try:
+            if not path.exists() and not path.is_symlink():
+                values = unit_properties(unit, user_mode=True)
+                if (
+                    values.get("LoadState") == "not-found"
+                    and values.get("ActiveState") == "inactive"
+                    and values.get("SubState") == "dead"
+                    and not values.get("FragmentPath")
+                    and not values.get("DropInPaths")
+                ):
+                    continue
+                path = Path(values.get("FragmentPath", ""))
+            if unit != expected:
                 content = path.read_text(encoding="utf-8")
                 selected, _ = command_selection(content, monitor=True, user=True)
-            except (OSError, UnicodeError, ValueError, TimerError) as error:
-                # An unreadable monitor cannot safely be excluded from this path.
-                raise ConfigurationError(
-                    f"Cannot identify monitor {unit}; review it first: {error}"
-                ) from error
-            if canonical_config_path(selected) != source:
-                continue
+                if canonical_config_path(selected) != source:
+                    continue
+        except (OSError, UnicodeError, ValueError, TimerError) as error:
+            # An unreadable monitor cannot safely be excluded from this path.
+            raise ConfigurationError(
+                f"Cannot identify monitor {unit}; review it first: {error}"
+            ) from error
         matches.append(_inspect_unit(unit, source))
     if len(matches) > 1:
         raise ConfigurationError(

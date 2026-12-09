@@ -64,14 +64,21 @@ def format_table(
     rows: Sequence[tuple[str, ...]],
     *,
     stream: TextIO,
-    details: Sequence[str] | None = None,
+    details: Sequence[str | Sequence[str]] | None = None,
 ) -> list[str]:
     """Use aligned columns or labeled records on narrow terminals; never truncate."""
     table = [tuple(safe_text(value, stream) for value in row) for row in rows]
     detail_lines = (
-        [safe_text(value, stream) for value in details]
+        [
+            [
+                safe_text(line, stream)
+                for line in ((value,) if isinstance(value, str) else value)
+                if line
+            ]
+            for value in details
+        ]
         if details is not None
-        else [""] * len(table)
+        else [[] for _ in table]
     )
     widths = [
         max(text_cells(row[index]) for row in [headings, *table]) for index in range(len(headings))
@@ -86,8 +93,7 @@ def format_table(
                 f"  {label + ':':<{label_width + 2}}{value}"
                 for label, value in zip(headings[1:], row[1:], strict=True)
             ]
-            if detail:
-                lines += [detail]
+            lines += detail
             lines += [""]
         return lines
 
@@ -101,7 +107,7 @@ def format_table(
     for index, (row, detail) in enumerate(zip(table, detail_lines, strict=True)):
         lines += [format_row(row)]
         if detail:
-            lines += [detail]
+            lines += detail
             if index < len(table) - 1:
                 lines += [""]
     return [*lines, "─" * table_width]

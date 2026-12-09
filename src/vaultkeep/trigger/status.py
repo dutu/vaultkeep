@@ -75,11 +75,14 @@ def _latest_attempt_status(state: InstanceState, *, verbose: bool) -> dict[str, 
 def trigger_health(status: Mapping[str, Any]) -> str:
     if (
         status.get("issues")
+        or status.get("recovery_without_monitor")
         or status["dispatch"] == "BLOCKED"
         or status["monitor"] in ("FAILED", "RESTARTING", "UPDATE REQUIRED")
-        or (status["enabled"] and status["monitor"] in ("NOT INSTALLED", "STOPPED"))
+        or (status["enabled"] and status["monitor"] == "STOPPED")
     ):
         return "WARNING"
+    if status["monitor"] == "NOT INSTALLED" and not status.get("read_error"):
+        return "OK"
     if status.get("read_error") or "UNKNOWN" in (status["monitor"], status["dispatch"]):
         return "UNKNOWN"
     return "OK"
@@ -121,6 +124,7 @@ def recovery_status(
     *,
     verbose: bool = False,
     installed: InstalledService | None = None,
+    installation_checked: bool = False,
 ) -> dict[str, Any]:
     """Inspect an existing monitor without trusting execution settings in the YAML."""
     result: dict[str, Any] = {
@@ -132,7 +136,7 @@ def recovery_status(
         "details": {"monitor_service": service_name(identity)},
     }
     try:
-        if installed is None:
+        if installed is None and not installation_checked:
             source = identity if isinstance(identity, Path) else identity.source_path
             installed = find_service(source)
         if installed is None:
@@ -185,10 +189,24 @@ def recovery_status(
             result["diagnostics"].append(blocked)
         if state is not None:
             result.update(_latest_attempt_status(state, verbose=verbose))
+        _report_missing_monitor_evidence(result, state)
     except (TriggerError, OSError) as error:
         result["diagnostics"].append(str(error))
         result["read_error"] = True
     return result
+
+
+def _report_missing_monitor_evidence(result: dict[str, Any], state: InstanceState | None) -> None:
+    latest = state.attempt_summaries[-1] if state and state.attempt_summaries else None
+    if result["monitor"] == "NOT INSTALLED" and (
+        result["dispatch"] in ("PENDING", "ACTIVE", "BLOCKED")
+        or (state and state.blocking_attempt_id)
+        or (latest and latest["outcome"] in ("outcome_unknown", "result_unknown"))
+    ):
+        result["recovery_without_monitor"] = True
+        result["diagnostics"].append(
+            "Trigger recovery records exist, but the monitor service is missing."
+        )
 
 
 def _monitor_status(scope: str | None) -> str:
@@ -269,9 +287,10 @@ def trigger_status(
     try:
         # An unused disabled Trigger must not make manual status depend on a
         # running user manager. Local units still reveal changed installations.
-        if installed is None and (
-            configured or any(service.units_root().glob("vaultkeep-trigger@*.service"))
-        ):
+        check_installation = configured or any(
+            service.units_root().glob("vaultkeep-trigger@*.service")
+        )
+        if installed is None and check_installation:
             installed = find_service(config.source_path)
         configured = configured or installed is not None
         if installed and (installed.legacy or installed.identity.scope != config.scope):
@@ -312,7 +331,9 @@ def trigger_status(
         if not configured:
             return None
         monitor = runtime
-        if runtime == "STOPPED":
+        if installed is None and runtime != "RUNNING" and check_installation:
+            monitor = "NOT INSTALLED"
+        elif runtime == "STOPPED":
             unit = RealSystemdController().unit_state(service_name(config))
             if unit:
                 configured = configured or unit.load_state != "not-found"
@@ -409,6 +430,7 @@ def trigger_status(
                 result["dispatched_seconds_ago"] = elapsed_seconds(launch.dispatched_at)
         if blocked:
             result["dispatch"] = "BLOCKED"
+        _report_missing_monitor_evidence(result, state)
         if state:
             # Check retained receipts for contradictions even when a newer attempt
             # determines the current outcome.
