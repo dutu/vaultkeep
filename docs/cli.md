@@ -671,7 +671,9 @@ for user scope and `/etc/vaultkeep/jobs` for root scope. The command takes no
 `--config` or `--param` options.
 
 The table shows manual jobs, Schedule instances, and Trigger monitors. Automation
-state describes the timer or monitor process. Backup activity describes the job’s
+state describes the timer or monitor process. A Trigger with a current health
+warning shows `WARNING` in that column, using the same rules as `status`.
+Backup activity describes the job’s
 local execution state. An active timer may be waiting for its next run, and an
 active Trigger monitor may be waiting for an application to shut down. Use
 [job status](#check-job-status) to check monitor health, pending work, and backup
@@ -826,9 +828,10 @@ vaultkeep --user --config /original/canonical/path/job.yaml trigger remove
 The original application owner and canonical path must still be identifiable. If a
 symlink was removed or retargeted, use its original resolved target path. Both commands
 preserve YAML, archives, execution state, and recovery evidence and never stop workers.
-They refuse active backups, pending requests, unreconciled attempts, blocked/corrupt
-state, and unresolved safety warnings. Review [Trigger recovery](trigger/recovery.md)
-before retrying. For a temporary maintenance pause that preserves enablement, use
+They refuse active backups, pending requests, unreconciled attempts, and blocked or
+corrupt state. Recorded attempt outcomes remain available for review and do not by
+themselves prevent service management. See [Trigger recovery](trigger/recovery.md).
+For a temporary maintenance pause that preserves enablement, use
 `systemctl --user stop <monitor-unit>` directly.
 
 A single verified legacy `vaultkeep-trigger@<job-id>-<execution-hash>.service` is

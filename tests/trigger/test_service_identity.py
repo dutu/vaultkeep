@@ -206,7 +206,7 @@ def test_old_execution_lock_blocks_changes_even_after_yaml_identity_changes(
 
 
 @pytest.mark.parametrize(
-    "kind", ["pending", "blocked", "active", "unassociated", "uncertain", "corrupt"]
+    "kind", ["pending", "blocked", "active", "unassociated", "blocking", "corrupt"]
 )
 def test_identity_transition_preserves_unresolved_old_evidence(installation, kind):
     job, manager = installation
@@ -223,15 +223,8 @@ def test_identity_transition_preserves_unresolved_old_evidence(installation, kin
         store.write_launch(LaunchRecord(request.attempt_id, "worker.service", utc_now()))
     elif kind == "blocked":
         store.write_blocked(job.job_id, "operator review required")
-    elif kind == "uncertain":
-        state.attempt_summaries = [
-            {
-                "attempt_id": request.attempt_id,
-                "request_id": request.request_id,
-                "outcome": "outcome_unknown",
-                "completed_at": utc_now(),
-            }
-        ]
+    elif kind == "blocking":
+        state.blocking_attempt_id = request.attempt_id
     store.write_instance(state)
     if kind == "corrupt":
         store.instance_path(job.job_id).write_text("{")
@@ -244,6 +237,46 @@ def test_identity_transition_preserves_unresolved_old_evidence(installation, kin
         service.manage_service(changed(job), "update")
     assert evidence(job) == before
     assert manager.mutations() == []
+
+
+@pytest.mark.parametrize("action", ["disable", "remove", "update"])
+@pytest.mark.parametrize("later_success", [False, True])
+def test_recorded_unknown_attempt_does_not_block_service_management(
+    installation, action, later_success
+):
+    job, manager = installation
+    service.manage_service(job, "install")
+    store = StateStore(state_root(job.scope))
+    state = InstanceState(instance_id=job.job_id)
+    request = make_request(job.instances[0])
+    store.write_request(request)
+    store.write_launch(LaunchRecord(request.attempt_id, "worker.service", utc_now()))
+    state.attempt_summaries = [
+        {
+            "attempt_id": request.attempt_id,
+            "request_id": request.request_id,
+            "outcome": "outcome_unknown",
+        }
+    ]
+    if later_success:
+        later = make_request(job.instances[0])
+        state.attempt_summaries.append(
+            {
+                "attempt_id": later.attempt_id,
+                "request_id": later.request_id,
+                "outcome": "created",
+            }
+        )
+    store.write_instance(state)
+    before = evidence(job)
+    manager.calls.clear()
+
+    service.manage_service(changed(job) if action == "update" else job.source_path, action)
+
+    unit = service.service_name(job)
+    assert ("disable", "--now", unit) in manager.mutations()
+    assert (manager.root / unit).exists() == (action != "remove")
+    assert evidence(job) == before
 
 
 def test_stop_rechecks_state_written_during_shutdown(installation):

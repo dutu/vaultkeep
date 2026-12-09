@@ -7,7 +7,6 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from vaultkeep.application import resolve_application
 from vaultkeep.backup.paths import WorkflowPaths, user_workflow_paths
 from vaultkeep.backup.status import backup_status
 from vaultkeep.cli.output import Console
@@ -19,10 +18,9 @@ from vaultkeep.diagnostics import concise, duration, timestamp
 from vaultkeep.errors import ConfigurationError, TimerError, ValidationIssue
 from vaultkeep.schedule.status import schedule_status
 from vaultkeep.state.identity import job_identity_hash
-from vaultkeep.trigger.config import from_prepared_job
 from vaultkeep.trigger.errors import TriggerError
 from vaultkeep.trigger.service import find_service
-from vaultkeep.trigger.status import recovery_status, trigger_status
+from vaultkeep.trigger.status import job_trigger_status, recovery_status, trigger_health
 
 
 def collect_status(
@@ -32,18 +30,9 @@ def collect_status(
     runtime_params: Mapping[str, str],
     verbose: bool = False,
 ) -> dict[str, Any]:
+    document: dict[str, Any] = {}
     try:
         document = load_document(config_path)
-    except ConfigurationError as error:
-        return _collect_recovery_status(
-            config_path,
-            {},
-            error,
-            user_mode=user_mode,
-            runtime_params=runtime_params,
-            verbose=verbose,
-        )
-    try:
         result = _collect_valid_status(
             config_path,
             validate_document(document),
@@ -52,7 +41,7 @@ def collect_status(
             verbose=verbose,
         )
     except ConfigurationError as error:
-        return _collect_recovery_status(
+        result = _collect_recovery_status(
             config_path,
             document,
             error,
@@ -60,7 +49,12 @@ def collect_status(
             runtime_params=runtime_params,
             verbose=verbose,
         )
-    result["configuration"] = {"status": "VALID", "errors": []}
+    else:
+        result["configuration"] = {"status": "VALID", "errors": []}
+    if "trigger" in result:
+        trigger = result["trigger"]
+        trigger.setdefault("issues", [])
+        trigger["health"] = trigger_health(trigger)
     return result
 
 
@@ -141,29 +135,7 @@ def _collect_valid_status(
         destination["diagnostics"].append(str(error))
     if "trigger" in raw.model_fields_set:
         if user_mode:
-            from vaultkeep.trigger.errors import TriggerError
-
-            try:
-                application = (
-                    resolve_application(config.application, user_mode=True, config_path=config_path)
-                    if config.application is not None
-                    else None
-                )
-                trigger = trigger_status(
-                    from_prepared_job(
-                        config, application, source=config_path.resolve(), params=parameters
-                    ),
-                    verbose=verbose,
-                )
-            except (VaultkeepError, TriggerError, OSError) as error:
-                trigger = {
-                    "enabled": config.trigger.enabled,
-                    "monitor": "UNKNOWN",
-                    "application": "UNKNOWN",
-                    "dispatch": "UNKNOWN",
-                    "diagnostics": [str(error)],
-                    "read_error": True,
-                }
+            trigger = job_trigger_status(config, config_path, parameters, verbose=verbose)
             if trigger is not None:
                 result["trigger"] = trigger
         elif config.trigger.enabled or config.application is not None:
@@ -236,9 +208,9 @@ def _collect_recovery_status(
                 config_path, document, runtime_params=runtime_params, trigger_defaults=True
             )
         except ConfigurationError:
-            result["trigger"] = recovery_status(config_path)
+            result["trigger"] = recovery_status(config_path, verbose=verbose)
         else:
-            result["trigger"] = recovery_status(monitor_selection)
+            result["trigger"] = recovery_status(monitor_selection, verbose=verbose)
     elif trigger is not None:
         result["trigger"] = {
             "enabled": None,
@@ -370,6 +342,7 @@ def print_status(data: dict[str, Any], output: Console, *, verbose: bool = False
                 output.status(trigger["application"]) + trigger.get("application_detail", ""),
             ),
             ("Dispatch", trigger["dispatch"]),
+            ("Health", output.status(trigger["health"])),
         ]
         if trigger.get("last_exit") is not None:
             rows.append(("Last exit", str(trigger["last_exit"])))
@@ -384,6 +357,12 @@ def print_status(data: dict[str, Any], output: Console, *, verbose: bool = False
             )
         if trigger.get("worker"):
             rows.append(("Worker", trigger["worker"]))
+        for issue in trigger["issues"]:
+            rows.extend([("Issue", issue["message"]), ("Reason", issue["reason"])])
+            if issue.get("attempt_id"):
+                rows.append(("Attempt", issue["attempt_id"]))
+            if issue.get("recorded_at"):
+                rows.append(("Recorded", timestamp(issue["recorded_at"])))
         rows.extend(("Detail", concise(item)) for item in trigger["diagnostics"])
         if trigger.get("log_path"):
             rows.append(("Log", trigger["log_path"]))

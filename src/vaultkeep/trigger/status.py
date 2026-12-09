@@ -2,26 +2,118 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from vaultkeep.application import resolve_application
 from vaultkeep.config.identity import JobIdentity
+from vaultkeep.config.models import JobConfig
 from vaultkeep.diagnostics import concise, elapsed_seconds
+from vaultkeep.errors import VaultkeepError
 from vaultkeep.locking import job_lock_owner
 from vaultkeep.trigger import service
 from vaultkeep.trigger.activity import application_status
-from vaultkeep.trigger.config import TriggerConfig
+from vaultkeep.trigger.config import TriggerConfig, from_prepared_job
 from vaultkeep.trigger.errors import BlockedError, StateError, TriggerError
-from vaultkeep.trigger.models import Receipt, parse_utc
+from vaultkeep.trigger.models import InstanceState, Receipt, parse_utc
 from vaultkeep.trigger.monitor import unit_name_for
 from vaultkeep.trigger.paths import monitor_lock_path, state_root
-from vaultkeep.trigger.service import find_service, path_scope, service_name
+from vaultkeep.trigger.service import InstalledService, find_service, path_scope, service_name
 from vaultkeep.trigger.state import StateStore
 from vaultkeep.trigger.systemd import RealSystemdController, UnitState
 
 
-def recovery_status(identity: JobIdentity | Path) -> dict[str, Any]:
+def _latest_attempt_issues(state: InstanceState, *, verbose: bool) -> list[dict[str, Any]]:
+    if not state.attempt_summaries:
+        return []
+    summary = state.attempt_summaries[-1]
+    descriptions = {
+        "outcome_unknown": (
+            "The latest Trigger backup attempt has an unknown outcome",
+            "The worker is no longer running and no completion result was recorded.",
+        ),
+        "result_unknown": (
+            "The latest Trigger backup attempt has an unknown outcome",
+            "The worker finished without a recognizable backup result.",
+        ),
+        "blocked": (
+            "The latest Trigger backup was blocked",
+            "Trigger did not start the backup.",
+        ),
+        "backup_failed": (
+            "The latest Trigger backup failed",
+            "The backup process reported a failure.",
+        ),
+        "integration_error": (
+            "The latest Trigger backup could not run",
+            "Trigger encountered an error while starting or running the worker.",
+        ),
+    }
+    description = descriptions.get(summary["outcome"])
+    if description is None:
+        return []
+    message, default_reason = description
+    reason = summary.get("reason")
+    if not reason or reason == "worker is absent and no completion evidence was recorded":
+        reason = default_reason
+    issue: dict[str, Any] = {"message": message, "reason": concise(reason)}
+    if verbose:
+        issue.update(attempt_id=summary["attempt_id"], recorded_at=summary.get("recorded_at"))
+    return [issue]
+
+
+def trigger_health(status: Mapping[str, Any]) -> str:
+    if (
+        status.get("issues")
+        or status["dispatch"] == "BLOCKED"
+        or status["monitor"] in ("FAILED", "RESTARTING", "UPDATE REQUIRED")
+        or (status["enabled"] and status["monitor"] in ("NOT INSTALLED", "STOPPED"))
+    ):
+        return "WARNING"
+    if status.get("read_error") or "UNKNOWN" in (status["monitor"], status["dispatch"]):
+        return "UNKNOWN"
+    return "OK"
+
+
+def job_trigger_status(
+    config: JobConfig,
+    config_path: Path,
+    parameters: Mapping[str, str],
+    *,
+    verbose: bool = False,
+    installed: InstalledService | None = None,
+) -> dict[str, Any] | None:
+    """Inspect Trigger for a resolved user job without reading backup inventory."""
+    try:
+        application = (
+            resolve_application(config.application, user_mode=True, config_path=config_path)
+            if config.application is not None
+            else None
+        )
+        return trigger_status(
+            from_prepared_job(config, application, source=config_path.resolve(), params=parameters),
+            verbose=verbose,
+            installed=installed,
+        )
+    except (VaultkeepError, TriggerError, OSError) as error:
+        return {
+            "enabled": config.trigger.enabled,
+            "monitor": "UNKNOWN",
+            "application": "UNKNOWN",
+            "dispatch": "UNKNOWN",
+            "diagnostics": [str(error)],
+            "read_error": True,
+        }
+
+
+def recovery_status(
+    identity: JobIdentity | Path,
+    *,
+    verbose: bool = False,
+    installed: InstalledService | None = None,
+) -> dict[str, Any]:
     """Inspect an existing monitor without trusting execution settings in the YAML."""
     result: dict[str, Any] = {
         "enabled": None,
@@ -32,7 +124,9 @@ def recovery_status(identity: JobIdentity | Path) -> dict[str, Any]:
         "details": {"monitor_service": service_name(identity)},
     }
     try:
-        installed = find_service(identity if isinstance(identity, Path) else identity.source_path)
+        if installed is None:
+            source = identity if isinstance(identity, Path) else identity.source_path
+            installed = find_service(source)
         if installed is None:
             result.update(enabled=False, monitor="NOT INSTALLED")
             if isinstance(identity, Path):
@@ -84,6 +178,8 @@ def recovery_status(identity: JobIdentity | Path) -> dict[str, Any]:
         result["active_attempt_id"] = attempt
         if blocked:
             result["diagnostics"].append(blocked)
+        if state is not None:
+            result["issues"] = _latest_attempt_issues(state, verbose=verbose)
     except (TriggerError, OSError) as error:
         result["diagnostics"].append(str(error))
         result["read_error"] = True
@@ -147,7 +243,9 @@ def _receipt(
     return receipt
 
 
-def trigger_status(config: TriggerConfig, *, verbose: bool = False) -> dict[str, Any] | None:
+def trigger_status(
+    config: TriggerConfig, *, verbose: bool = False, installed: InstalledService | None = None
+) -> dict[str, Any] | None:
     """Return configured monitoring or retained recovery evidence; omit unused placeholders."""
     configured = bool(config.enabled_instances())
     diagnostics: list[str] = []
@@ -166,14 +264,13 @@ def trigger_status(config: TriggerConfig, *, verbose: bool = False) -> dict[str,
     try:
         # An unused disabled Trigger must not make manual status depend on a
         # running user manager. Local units still reveal changed installations.
-        installed = (
-            find_service(config.source_path)
-            if configured or any(service.units_root().glob("vaultkeep-trigger@*.service"))
-            else None
-        )
+        if installed is None and (
+            configured or any(service.units_root().glob("vaultkeep-trigger@*.service"))
+        ):
+            installed = find_service(config.source_path)
         configured = configured or installed is not None
         if installed and (installed.legacy or installed.identity.scope != config.scope):
-            result = recovery_status(config.source_path)
+            result = recovery_status(config.source_path, verbose=verbose, installed=installed)
             result["details"]["desired_execution_identity"] = f"{config.job_id}-{config.scope}"
             result["details"]["desired_params"] = config.params
             result["monitor"] = "UPDATE REQUIRED"
@@ -196,9 +293,7 @@ def trigger_status(config: TriggerConfig, *, verbose: bool = False) -> dict[str,
                 )
         blocked = store.read_blocked(config.job_id)
         if blocked:
-            diagnostics.extend(
-                [concise(blocked), "Preserve records and follow recovery instructions"]
-            )
+            diagnostics.append(concise(blocked))
         state = store.read_instance(config.job_id)
         runtime = _monitor_status(path_scope(config.source_path)).upper()
         activity, attempt_id = store.dispatch_activity(config.job_id, state, blocked)
@@ -316,45 +411,27 @@ def trigger_status(config: TriggerConfig, *, verbose: bool = False) -> dict[str,
         if blocked:
             result["dispatch"] = "BLOCKED"
         if state:
-            # Summaries remain orchestration evidence. Only initiation problems and
-            # unresolved safety annotations belong here; backup results live in Backup.
+            # Check retained receipts for contradictions even when a newer attempt
+            # determines the current outcome.
             for summary in state.attempt_summaries:
                 receipt = _receipt(
                     store, summary["attempt_id"], config.job_id, summary["request_id"]
                 )
                 if receipt and receipt.outcome.value != summary["outcome"]:
                     raise StateError("contradictory completion outcomes")
+            issues = _latest_attempt_issues(state, verbose=verbose)
+            result["issues"] = issues
             if state.attempt_summaries:
                 last = state.attempt_summaries[-1]
-                if last["outcome"] in (
-                    "blocked",
-                    "deferred",
-                    "integration_error",
-                    "outcome_unknown",
-                ):
-                    diagnostics.append(
-                        {
-                            "blocked": "Previous dispatch BLOCKED; backup was not started",
-                            "deferred": "Previous dispatch DEFERRED; job lock was held",
-                            "integration_error": (
-                                "Previous dispatch EXECUTION ERROR; check worker diagnostics"
-                            ),
-                            "outcome_unknown": (
-                                "Previous dispatch outcome UNKNOWN; do not replay the attempt"
-                            ),
-                        }[last["outcome"]]
-                    )
+                deferred = last["outcome"] == "deferred"
+                if deferred:
+                    diagnostics.append("Previous dispatch DEFERRED; job lock was held")
                     if last.get("reason"):
                         diagnostics.append(concise(last["reason"]))
+                if issues or deferred:
                     log = store.log_path(last["attempt_id"])
                     if log.is_file():
                         result["log_path"] = str(log)
-            for summary in state.attempt_summaries:
-                if summary["outcome"] in ("outcome_unknown", "result_unknown"):
-                    diagnostics.append(
-                        "Worker outcome UNKNOWN; preserve dispatch records "
-                        "and do not replay the attempt"
-                    )
             if verbose or config.log_level == "DEBUG":
                 result["details"].update(
                     {

@@ -132,6 +132,12 @@ Inspect this section as the non-root application owner with `--user`.
 - `Dispatch` describes requests and worker orchestration: idle, pending, active,
   awaiting reconciliation, blocked, or unknown. Pending requests and worker health
   remain separate from actual backup activity.
+- `Health` reports `OK`, `WARNING`, or `UNKNOWN` independently of enablement.
+  The latest recorded Trigger attempt determines any outcome warning. A newer
+  successful Trigger attempt clears an earlier failure or unknown outcome from
+  current health. Monitor and dispatch problems are evaluated separately. For a
+  warning about an attempt, status shows the issue and reason. Verbose status
+  includes the attempt ID and when the outcome was recorded, when available.
 - Diagnostics retain rejected submissions, final-recheck blocks, uncertain dispatches,
   and unknown worker outcomes. A blocked final recheck did not start a backup.
   Application restarts or monitoring gaps do not independently classify archives.
@@ -179,7 +185,9 @@ Verbose and debug reports can add `backup.details`, `backup.diagnostic_tail`, an
 
 Trigger fields include `enabled`, `monitor`, `monitor_updated_seconds_ago`,
 `application`, `application_detail`, `dispatch`, `pending_request_id`,
-`active_attempt_id` and `diagnostics`. A root-mode inspection reports
+`active_attempt_id`, `health`, `issues`, and `diagnostics`. Each issue has a
+`message` and `reason`. With `--verbose`, it also includes `attempt_id` and
+`recorded_at` when available. A root-mode inspection reports
 Trigger as unknown with an instruction to inspect the owner's user-mode job.
 Worker and dispatch-age fields are included when observed.
 Recovery inspection adds `last_exit` when systemd provides it. Its automation `enabled`

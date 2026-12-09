@@ -189,8 +189,70 @@ def test_dispatch_outcomes_are_never_backup_results(selected_job, store, outcome
     store.write_instance(state)
     data = report(path)
     assert data["backup"]["previous"] is None
-    assert data["trigger"]["diagnostics"]
+    assert data["trigger"]["diagnostics"] or data["trigger"]["issues"]
     assert "previous" not in data["trigger"]
+
+
+@pytest.mark.parametrize("outcome", [AttemptOutcome.OUTCOME_UNKNOWN, AttemptOutcome.RESULT_UNKNOWN])
+def test_unknown_outcome_warns_until_a_later_trigger_attempt_succeeds(
+    selected_job, store, capsys, outcome
+):
+    from vaultkeep.backup.execution import Execution
+    from vaultkeep.backup.paths import user_workflow_paths
+
+    path, config, state = selected_job
+    earlier = make_request(config.instances[0])
+    later = make_request(config.instances[0])
+    recorded_at = "2026-11-04T21:04:21+00:00"
+    state.attempt_summaries = [
+        {
+            "attempt_id": earlier.attempt_id,
+            "request_id": earlier.request_id,
+            "outcome": outcome.value,
+            "recorded_at": recorded_at,
+        }
+    ]
+    store.write_instance(state)
+    with Execution(user_workflow_paths(), config.job_id, config.scope) as active:
+        active.complete("created")
+
+    data = report(path)
+    assert data["backup"]["activity"] == "IDLE"
+    assert data["backup"]["previous"]["result"] == "SUCCESS"
+    trigger = data["trigger"]
+    assert trigger["monitor"] == "RUNNING"
+    assert trigger["dispatch"] == "IDLE"
+    assert trigger["health"] == "WARNING"
+    (issue,) = trigger["issues"]
+    assert "attempt_id" not in issue and "recorded_at" not in issue
+    assert "unknown outcome" in issue["message"]
+
+    args = ["--no-color", "--user", "--config", str(path), "status", "--verbose"]
+    assert main(args) == 0
+    human = " ".join(capsys.readouterr().out.split())
+    assert "Health WARNING" in human
+    assert f"Issue {issue['message']}" in human
+    assert f"Reason {issue['reason']}" in human
+    assert f"Attempt {earlier.attempt_id}" in human
+    assert "Recorded 2026-11-" in human
+    assert "do not replay" not in human
+
+    assert main([*args, "--json"]) == 0
+    (verbose_issue,) = json.loads(capsys.readouterr().out)["trigger"]["issues"]
+    assert verbose_issue == {**issue, "attempt_id": earlier.attempt_id, "recorded_at": recorded_at}
+
+    state.attempt_summaries.append(
+        {
+            "attempt_id": later.attempt_id,
+            "request_id": later.request_id,
+            "outcome": AttemptOutcome.CREATED.value,
+        }
+    )
+    store.write_instance(state)
+    trigger = report(path)["trigger"]
+    assert trigger["health"] == "OK"
+    assert trigger["issues"] == []
+    assert store.read_instance("app").attempt_summaries[0]["outcome"] == outcome.value
 
 
 def test_unassociated_launch_is_dispatch_activity_without_running_backup(selected_job, store):

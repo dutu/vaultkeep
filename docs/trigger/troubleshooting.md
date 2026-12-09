@@ -58,8 +58,8 @@ Use `status --verbose` to compare the installed execution identity/parameters wi
 current desired selection. `UPDATE REQUIRED` or an execution-identity startup error
 requires `trigger update`; restarting systemd alone does not authorize a switch.
 If validation reports the mismatch, correct other configuration/runtime errors first,
-then update and validate again. Active backups, pending/unreconciled work, corrupt
-state, and unresolved safety warnings must be resolved before the transition.
+then update and validate again. Active backups, pending or unreconciled work, and
+blocked or corrupt state must be resolved before the transition.
 
 A single verified legacy service migrates during `trigger update` or `trigger install`.
 Multiple services referencing one path are a conflict. Preserve their definitions and

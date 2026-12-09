@@ -11,7 +11,9 @@ from vaultkeep.cli import jobs, main
 from vaultkeep.config.identity import JobIdentity
 from vaultkeep.errors import TimerError
 from vaultkeep.schedule import TimerManager
+from vaultkeep.trigger.models import InstanceState, utc_now
 from vaultkeep.trigger.service import InstalledService
+from vaultkeep.trigger.state import StateStore
 
 
 @pytest.mark.parametrize("user_mode", [False, True])
@@ -132,7 +134,11 @@ def test_jobs_list_uses_installed_trigger_selection(monkeypatch, tmp_path, capsy
     (manager.paths.units_root / unit).touch()
     identity = JobIdentity(path, "app", {"repo": "saved"})
     service = InstalledService(
-        unit, identity, "", {"ActiveState": "active", "SubState": "running"}, False
+        unit,
+        identity,
+        "",
+        {"ActiveState": "active", "SubState": "running", "UnitFileState": "enabled"},
+        False,
     )
 
     def find(source):
@@ -145,11 +151,64 @@ def test_jobs_list_uses_installed_trigger_selection(monkeypatch, tmp_path, capsy
 
     monkeypatch.setattr(jobs, "find_service", find)
     monkeypatch.setattr(jobs, "backup_status", backup)
+    monkeypatch.setattr("vaultkeep.trigger.status.state_root", lambda _: tmp_path / "trigger-state")
     assert main(["--user", "jobs", "list", "--verbose"]) == 0
     result = capsys.readouterr()
     assert "Trigger" in result.out and "ACTIVE" in result.out and "On app shutdown" in result.out
     assert str(path) in result.out and "--param repo=saved" in result.out
     assert result.err == ""
+
+
+def test_jobs_list_and_status_share_current_trigger_warning(
+    monkeypatch, tmp_path, valid_config, capsys
+):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    path = TimerManager(user_mode=True).paths.jobs_root / "app.yaml"
+    path.parent.mkdir(parents=True)
+    valid_config["schedule"] = {"enabled": False}
+    valid_config["trigger"] = {"enabled": True}
+    valid_config["application"] = {
+        "name": "electrum",
+        "data_dir": str(tmp_path / "wallet"),
+        "matcher": {"entrypoints": [{"kind": "script", "value": "/opt/electrum/run"}]},
+    }
+    path.write_text(json.dumps(valid_config))
+    identity = JobIdentity(path, "app", {})
+    installed = InstalledService(
+        "vaultkeep-trigger@app.service",
+        identity,
+        "",
+        {"ActiveState": "active", "SubState": "running", "UnitFileState": "enabled"},
+        False,
+    )
+    store = StateStore(tmp_path / "trigger-state")
+    monkeypatch.setattr(jobs, "find_service", lambda _: installed)
+    monkeypatch.setattr("vaultkeep.trigger.status.find_service", lambda _: installed)
+    monkeypatch.setattr("vaultkeep.trigger.status.state_root", lambda _: store.root)
+    monkeypatch.setattr("vaultkeep.trigger.status._monitor_status", lambda _: "running")
+    monkeypatch.setattr(
+        "vaultkeep.trigger.status._monitor_started_at", lambda _: "2000-01-01T00:00:00Z"
+    )
+
+    state = InstanceState(instance_id="app", last_monitor_update=utc_now())
+    for outcome, expected_health, expected_state in (
+        ("outcome_unknown", "WARNING", "WARNING"),
+        ("created", "OK", "ACTIVE"),
+    ):
+        state.attempt_summaries.append(
+            {"attempt_id": outcome, "request_id": outcome, "outcome": outcome}
+        )
+        store.write_instance(state)
+        assert main(["--user", "--config", str(path), "status", "--json"]) == 0
+        assert json.loads(capsys.readouterr().out)["trigger"]["health"] == expected_health
+
+        assert main(["--user", "jobs", "list"]) == 0
+        result = capsys.readouterr()
+        row = next(line for line in result.out.splitlines() if line.startswith("app"))
+        assert row.split() == ["app", "Trigger", expected_state, "IDLE", "On", "app", "shutdown"]
+        assert result.err == ""
 
 
 @pytest.mark.parametrize("option", [("--config", "some.yaml"), ("--param", "repo=nas-a")])

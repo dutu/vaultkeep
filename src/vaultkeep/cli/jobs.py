@@ -21,6 +21,7 @@ from vaultkeep.schedule import TimerManager
 from vaultkeep.schedule.status import timer_status
 from vaultkeep.trigger.errors import TriggerError
 from vaultkeep.trigger.service import find_service, units_root
+from vaultkeep.trigger.status import job_trigger_status, recovery_status, trigger_health
 from vaultkeep.validation import prepare_config
 
 _EMPTY = "—"
@@ -145,11 +146,12 @@ def _job_rows(
     scheduled = config is not None and config.schedule.enabled
     triggered = config is not None and config.trigger.enabled
     params = config.trigger.params if config is not None and triggered else {}
+    prepared = None
     default_identity = None
     selection_state = "INVALID"
     if config is not None:
         try:
-            prepare_config(
+            prepared = prepare_config(
                 config, config_path=path, runtime_params=params, allow_disabled_retention=True
             )
         except ConfigurationError as error:
@@ -173,6 +175,15 @@ def _job_rows(
             warnings.append(f"{name}: {error}")
             yield JobRow(name, "Trigger", "UNKNOWN", default_identity if triggered else None)
             return
+        if prepared is not None and "trigger" in prepared.model_fields_set:
+            trigger = job_trigger_status(prepared, path, params, installed=installed)
+        elif installed is not None:
+            trigger = recovery_status(path, installed=installed)
+        else:
+            trigger = None
+        health = trigger_health(trigger) if trigger is not None else "UNKNOWN"
+        if trigger is not None and trigger.get("read_error"):
+            warnings.extend(f"{name}: {message}" for message in trigger["diagnostics"])
         if installed is not None:
             values = installed.values
             state = (
@@ -183,11 +194,14 @@ def _job_rows(
             yield JobRow(
                 installed.identity.job_id,
                 "Trigger",
-                state,
+                "WARNING" if health == "WARNING" else state,
                 installed.identity,
                 "On app shutdown" if state == "ACTIVE" else _EMPTY,
                 True,
             )
+            return
+        if triggered and health == "WARNING":
+            yield JobRow(name, "Trigger", "WARNING", default_identity)
             return
     if triggered:
         state = "NOT INSTALLED" if manager.user_mode else "USER MODE REQUIRED"

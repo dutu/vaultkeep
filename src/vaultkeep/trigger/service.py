@@ -280,17 +280,7 @@ def _require_safe_stop(config: TriggerConfig | JobIdentity) -> None:
         state = store.read_instance(instance_id)
         blocked = store.read_blocked(instance_id)
         activity, attempt = store.dispatch_activity(instance_id, state, blocked)
-        uncertain = state and any(
-            item["outcome"] in ("blocked", "outcome_unknown", "result_unknown")
-            for item in state.attempt_summaries
-        )
-        if (
-            blocked
-            or attempt
-            or activity == "pending"
-            or uncertain
-            or (state and state.blocking_attempt_id)
-        ):
+        if blocked or attempt or activity == "pending" or (state and state.blocking_attempt_id):
             raise BlockedError(
                 "Cannot stop monitor with active, pending or unreconciled backup/safety state; "
                 "inspect status and review Trigger recovery records before retrying"
