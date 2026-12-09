@@ -2,8 +2,6 @@
 
 Vaultkeep creates independent archive backups on Debian 13, manually, on a systemd schedule, or after an application stops. Unchanged sources create no new archive. Each backup includes an archive, SHA-256 checksum and JSON manifest, and can be restored without Vaultkeep.
 
-[Installation](#1-installation) · [Configuration](#2-configuration) · [CLI](#3-cli-reference) · [Restore](#4-restore) · [Update](#5-update-or-reinstall) · [Uninstall](#6-uninstall) · [Appendix](#appendix)
-
 | Mode | User | Root | Behavior |
 | --- | --- | --- | --- |
 | Manual | Yes | Yes | Run on demand |
@@ -11,6 +9,38 @@ Vaultkeep creates independent archive backups on Debian 13, manually, on a syste
 | Trigger | Yes | No | Backup after confirmed application shutdown |
 
 Schedule and Trigger are mutually exclusive per job. Manual execution remains available with either.
+
+## Table of contents
+
+- [1. Installation](#1-installation)
+  - [Requirements](#requirements)
+  - [Install Vaultkeep](#install-vaultkeep)
+  - [Initial setup](#initial-setup)
+    - [Choose execution scope](#choose-execution-scope)
+    - [Choose a template](#choose-a-template)
+    - [Configure the job](#configure-the-job)
+    - [Test the first backup](#test-the-first-backup)
+    - [Enable automatic backups (optional)](#enable-automatic-backups-optional)
+      - [Schedule](#schedule)
+      - [Trigger](#trigger)
+- [2. Configuration](#2-configuration)
+  - [Add a job](#add-a-job)
+  - [Update a job](#update-a-job)
+  - [Disable or remove a job](#disable-or-remove-a-job)
+  - [Switch between Schedule and Trigger](#switch-between-schedule-and-trigger)
+- [3. CLI reference](#3-cli-reference)
+- [4. Restore](#4-restore)
+  - [Unencrypted archive](#unencrypted-archive)
+  - [Encrypted archive](#encrypted-archive)
+- [5. Update or reinstall](#5-update-or-reinstall)
+- [6. Uninstall](#6-uninstall)
+- [Appendix](#appendix)
+  - [A. Destination and backup safety](#a-destination-and-backup-safety)
+  - [B. Backup integrity and retention](#b-backup-integrity-and-retention)
+  - [C. Application consistency and Trigger identity](#c-application-consistency-and-trigger-identity)
+  - [D. Troubleshooting](#d-troubleshooting)
+  - [E. Installation and maintenance behavior](#e-installation-and-maintenance-behavior)
+  - [F. Documentation](#f-documentation)
 
 ## 1. Installation
 
@@ -355,6 +385,8 @@ cd /path/to/vaultkeep
 git fetch --tags --prune
 # Replace with the intended release tag or reviewed commit
 git checkout NEW_RELEASE_TAG_OR_COMMIT
+# or
+git pull --ff-only
 sudo ./install.sh update --dry-run
 # Review the dry run before updating
 sudo ./install.sh update
