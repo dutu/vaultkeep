@@ -225,8 +225,8 @@ def _dispatch(
                 elif namespace.action == "disable":
                     manager.disable(namespace.config, runtime_params=runtime_params)
                 else:
-                    manager.remove(namespace.config, runtime_params=runtime_params)
-                    output.fields([("Schedule remove", "OK")])
+                    removed = manager.remove(namespace.config, runtime_params=runtime_params)
+                    output.fields([("Schedule remove", "OK" if removed else "NOT INSTALLED")])
                 if namespace.action in ("install", "update"):
                     output.print(f"schedule {namespace.action}: completed")
                 return 0

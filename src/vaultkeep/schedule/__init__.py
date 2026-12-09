@@ -251,7 +251,8 @@ class TimerManager:
 
     def disable(
         self, config_path: Path, *, runtime_params: Mapping[str, str] | None = None
-    ) -> None:
+    ) -> bool:
+        """Stop and disable the timer, returning False if it is absent."""
         parameters = dict(runtime_params or {})
         resolved = self._managed_path(config_path)
         runtime_owner(self.user_mode, config_path=resolved)
@@ -267,9 +268,10 @@ class TimerManager:
                 "review its installed files and ownership registry"
             ) from error
         if values["LoadState"] == "not-found":
-            return
+            return False
         self._systemctl("disable", "--now", self._unit(instance))
         self._systemctl("clean", "--what=state", self._unit(instance))
+        return True
 
     def inspect_instance(
         self, config_path: Path, instance: str, parameters: Mapping[str, str]
@@ -336,11 +338,13 @@ class TimerManager:
             )
         return values
 
-    def remove(self, config_path: Path, *, runtime_params: Mapping[str, str] | None = None) -> None:
+    def remove(self, config_path: Path, *, runtime_params: Mapping[str, str] | None = None) -> bool:
+        """Remove the timer and return whether it was installed."""
         parameters = dict(runtime_params or {})
         config = self._load_managed(config_path, require_enabled=False, runtime_params=parameters)
         instance = self._instance_id(config_path, config.job.id, parameters)
-        self.disable(config_path, runtime_params=parameters)
+        if not self.disable(config_path, runtime_params=parameters):
+            return False
         if self.user_mode:
             for unit_file in (
                 self._timer_drop_in_path(instance),
@@ -358,6 +362,7 @@ class TimerManager:
                     drop_in.parent.rmdir()
         self._daemon_reload()
         self._unregister(instance)
+        return True
 
     def next(self, config_path: Path, *, runtime_params: Mapping[str, str] | None = None) -> str:
         parameters = dict(runtime_params or {})

@@ -640,8 +640,9 @@ vaultkeep [--user] --config <job.yaml> schedule remove
 
 `schedule remove` disables and stops the timer, removes the per-job systemd drop-in, reloads the appropriate systemd manager, and unregisters the timer from Vaultkeep's timer ownership registry. It does not delete the job YAML file, local job state, or backup archives.
 
-Successful removal prints `Schedule remove:  OK`, including when the schedule is
-already absent.
+Successful removal prints `Schedule remove:  OK`. If the selected schedule is
+already absent, the command prints `Schedule remove:  NOT INSTALLED` and exits
+with status 0 without changing systemd or the ownership registry.
 
 `schedule update` preserves timer enablement. `schedule disable` stops/disables
 future starts and clears persistent timer timestamps; `remove` also unregisters the

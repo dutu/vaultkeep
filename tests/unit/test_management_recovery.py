@@ -588,6 +588,33 @@ def test_uninstalled_schedule_disable_is_idempotent(resources):
     assert resources.commands == []
 
 
+def test_schedule_remove_reports_when_timer_is_already_absent(resources, capsys):
+    manager = resources.manager
+    timer_file = manager._timer_drop_in_path("app")
+    service_file = manager._service_drop_in_path("app")
+
+    assert cli(resources, "schedule", "remove") == 0
+    assert capsys.readouterr().out == "Schedule remove:  OK\n"
+    assert resources.commands == [
+        ("disable", "--now", resources.timer),
+        ("clean", "--what=state", resources.timer),
+        ("daemon-reload",),
+    ]
+    assert not timer_file.exists()
+    assert not service_file.exists()
+    assert "app" not in manager._registry()
+
+    del resources.states[resources.timer]
+    resources.commands.clear()
+    registry_inode = manager.paths.registry_path.stat().st_ino
+
+    assert cli(resources, "schedule", "remove") == 0
+    assert capsys.readouterr().out == "Schedule remove:  NOT INSTALLED\n"
+    assert resources.commands == []
+    assert manager.paths.registry_path.stat().st_ino == registry_inode
+    assert resources.states[resources.monitor]["ActiveState"] == "active"
+
+
 def test_schedule_path_and_job_id_conflict_is_never_ignored(resources):
     resources.document["job"]["id"] = "other"
     invalidate(resources)

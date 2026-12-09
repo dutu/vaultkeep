@@ -285,6 +285,8 @@ vaultkeep --user --config "$job_config" schedule disable
 vaultkeep --user --config "$job_config" schedule remove
 ```
 
+The removal command reports `NOT INSTALLED` if the selected timer is already absent.
+
 **Trigger:**
 
 ```bash
