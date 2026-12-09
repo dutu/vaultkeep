@@ -49,9 +49,14 @@ def schedule_status(
 ) -> dict[str, Any]:
     manager = TimerManager(user_mode=user_mode)
     instance = manager._instance_id(config_path, config.job.id, runtime_params)
+    return timer_status(manager, instance, enabled=config.schedule.enabled)
+
+
+def timer_status(manager: TimerManager, instance: str, *, enabled: bool) -> dict[str, Any]:
+    """Report a timer's state for an identified instance."""
     unit = manager._unit(instance)
     result: dict[str, Any] = {
-        "enabled": config.schedule.enabled,
+        "enabled": enabled,
         "timer": unit,
         "installed": None,
         "health": "UNKNOWN",
@@ -60,7 +65,7 @@ def schedule_status(
     }
     try:
         result["installed"] = manager._timer_drop_in_path(instance).is_file()
-        values = unit_properties(unit, user_mode=user_mode)
+        values = unit_properties(unit, user_mode=manager.user_mode)
         if values["LoadState"] == "not-found":
             result["installed"] = False
         result["health"] = (
@@ -75,7 +80,7 @@ def schedule_status(
             else "STOPPED"
         )
         result["timer_enabled"] = values.get("UnitFileState") in ("enabled", "enabled-runtime")
-        if not config.schedule.enabled and result["timer_enabled"]:
+        if not enabled and result["timer_enabled"]:
             result["diagnostics"].append("Timer is enabled while scheduling is disabled in the job")
         next_time = values.get("NextElapseUSecRealtime", "")
         if next_time and next_time not in ("n/a", "infinity", "0"):

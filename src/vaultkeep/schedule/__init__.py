@@ -632,31 +632,7 @@ class TimerManager:
         }
         selections: dict[Path, list[dict[str, str]]] = {}
         for instance, timer_path in sorted(registry.items()):
-            if timer_path != str(self._timer_drop_in_path(instance)):
-                raise TimerError(
-                    f"Timer ownership registry path does not match instance: {instance}"
-                )
-            service_path = self._service_drop_in_path(instance)
-            if not self.user_mode and not service_path.exists():
-                # Without an override, the root service template always uses %i.yaml.
-                # Instance names alone cannot identify a parameterized selection.
-                config_path = (self.paths.jobs_root / f"{instance}.yaml").resolve()
-                parameters: dict[str, str] = {}
-            else:
-                try:
-                    config_path, parameters = command_selection(
-                        service_path.read_text(encoding="utf-8"),
-                        monitor=False,
-                        user=self.user_mode,
-                    )
-                except (OSError, ValueError) as error:
-                    raise TimerError(
-                        f"Cannot read timer parameter selection {service_path}: {error}"
-                    ) from error
-                config_path = config_path.resolve()
-                parameters = parse_runtime_parameters(
-                    [f"{key}={value}" for key, value in parameters.items()]
-                )
+            config_path, parameters = self._registered_selection(instance, timer_path)
             if config_path not in templates:
                 if (
                     deleted is not None
@@ -698,6 +674,25 @@ class TimerManager:
                 else:
                     jobs.append((config_path, config, parameters))
         return jobs
+
+    def _registered_selection(self, instance: str, timer_path: str) -> tuple[Path, dict[str, str]]:
+        if timer_path != str(self._timer_drop_in_path(instance)):
+            raise TimerError(f"Timer ownership registry path does not match instance: {instance}")
+        service_path = self._service_drop_in_path(instance)
+        if not self.user_mode and not service_path.exists():
+            # The root service template uses %i.yaml unless it has an override.
+            return (self.paths.jobs_root / f"{instance}.yaml").resolve(), {}
+        try:
+            config_path, parameters = command_selection(
+                service_path.read_text(encoding="utf-8"), monitor=False, user=self.user_mode
+            )
+        except (OSError, ValueError) as error:
+            raise TimerError(
+                f"Cannot read timer parameter selection {service_path}: {error}"
+            ) from error
+        return config_path.resolve(), parse_runtime_parameters(
+            [f"{key}={value}" for key, value in parameters.items()]
+        )
 
     def _load_template(self, config_path: Path) -> JobConfig:
         resolved = self._managed_path(config_path)

@@ -100,6 +100,12 @@ def create_parser() -> argparse.ArgumentParser:
     )
     commands.add_parser("run", help="run this job's backup now")
     commands.add_parser("list", help="list this job's backups and preview retention")
+    jobs = commands.add_parser("jobs", help="inspect jobs in the selected scope")
+    job_actions = jobs.add_subparsers(dest="action", required=True)
+    jobs_list = job_actions.add_parser("list", help="list backup jobs and their activity")
+    jobs_list.add_argument(
+        "--verbose", action="store_true", help="show YAML paths and saved parameters"
+    )
     verify = commands.add_parser("verify", help="verify this job's stored backups")
     verify.add_argument(
         "--verbose",

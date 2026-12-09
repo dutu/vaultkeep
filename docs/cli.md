@@ -34,6 +34,7 @@ vaultkeep --user --config <job.yaml> [--param KEY=VALUE ...] trigger disable
 vaultkeep --user --config <job.yaml> [--param KEY=VALUE ...] trigger remove
 vaultkeep --user --config <job.yaml> [--param KEY=VALUE ...] trigger monitor
 
+vaultkeep [--user] jobs list [--verbose]
 vaultkeep [--user] schedules list
 vaultkeep [--user] schedules validate
 vaultkeep [--user] schedules sync [--dry-run]
@@ -58,6 +59,7 @@ verification, pruning, and timer management require root privileges; use `sudo`.
 - [Validation](#validate-a-job-configuration)
 - [Run](#run-a-job-manually)
 - [List](#list-job-backups)
+- [Job inventory](#list-jobs)
 - [Verify](#verify-job-backups)
 - [Prune](#prune-job-backups)
 - [One job timer](#configure-a-job-timer)
@@ -653,6 +655,32 @@ settings. The managed jobs directory, filename, parameter selection, ownership r
 and installed unit must still agree. It refuses unverified or locally overridden units
 and reports service-manager failures. Repeated disabling succeeds. `install`, `update`,
 `next`, and `remove` continue to require a fully valid configuration.
+
+## List jobs
+
+```sh
+vaultkeep --user jobs list
+vaultkeep --user jobs list --verbose
+sudo vaultkeep jobs list --verbose
+```
+
+`jobs list` inspects `.yaml` and `.yml` files directly in the selected scope’s jobs
+directory. The default locations are `${XDG_CONFIG_HOME:-$HOME/.config}/vaultkeep/jobs`
+for user scope and `/etc/vaultkeep/jobs` for root scope. The command takes no
+`--config` or `--param` options.
+
+The table shows manual jobs, Schedule instances, and Trigger monitors. Automation
+state describes the timer or monitor process. Backup activity describes the job’s
+local execution state. An active timer may be waiting for its next run, and an
+active Trigger monitor may be waiting for an application to shut down. Use
+[job status](#check-job-status) to check monitor health, pending work, and backup
+activity before removal.
+
+Each registered timer selection can have its own row. `--verbose` adds the YAML path
+and saved `--param` arguments for each installed selection. A template that needs
+parameters without a saved selection shows unknown backup activity. Invalid
+configuration files remain visible. Inspection failures report a warning and exit
+with code 15 while leaving available rows in the table.
 
 ## Manage all job timers
 

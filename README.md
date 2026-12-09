@@ -253,6 +253,28 @@ Schedule update preserves enablement; Trigger update enables and restarts the mo
 
 ### Disable or remove a job
 
+1. List jobs and check their automation and backup activity. Run the user command as the job owner:
+
+   ```bash
+   vaultkeep --user jobs list --verbose
+   ```
+
+   For root jobs:
+
+   ```bash
+   sudo vaultkeep jobs list --verbose
+   ```
+
+   The table covers the selected scope’s jobs directory. **Automation state** shows the timer or monitor state, and **Backup** shows whether that job instance is running a backup. See [List jobs](docs/cli.md#list-jobs).
+
+2. Set `job_config` to the YAML path shown for the job you want to manage. Include any saved `--param KEY=VALUE` options before the command when checking or removing that instance.
+
+   ```bash
+   vaultkeep --user --config "$job_config" status --verbose
+   ```
+
+   Check **Schedule** for timer state, **Trigger** for monitor and dispatch state, and **Backup → Activity** for a running backup. For root jobs, run the status check with `sudo vaultkeep` and the root job's YAML path. See the [status reference](docs/status.md).
+
 Run only the commands applicable to the job. To stop automation temporarily, use `disable`; to remove its installed automation, use `remove` as well.
 
 **Schedule:**
@@ -319,6 +341,7 @@ Scope-wide commands do not use the per-job prefix:
 
 | Command (after `vaultkeep --user` or `sudo vaultkeep`) | Purpose |
 | --- | --- |
+| `jobs list [--verbose]` | List jobs, automation state, and backup activity |
 | `schedules list` | Inspect timers |
 | `schedules validate` | Validate schedules |
 | `schedules sync --dry-run` | Preview bulk schedule changes |

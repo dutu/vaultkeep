@@ -114,8 +114,10 @@ def _dispatch(
 
     if namespace.command is None:
         parser.error("a command is required")
-    if namespace.command != "schedules" and namespace.config is None:
+    if namespace.command not in ("jobs", "schedules") and namespace.config is None:
         parser.error("--config is required for this command")
+    if namespace.command == "jobs" and (namespace.config is not None or namespace.param):
+        parser.error("jobs list takes no --config or --param")
     if namespace.command == "schedules" and namespace.param:
         parser.error("--param requires --config")
     try:
@@ -124,6 +126,12 @@ def _dispatch(
         output.issue(error)
         return 3
     try:
+        if namespace.command == "jobs":
+            from vaultkeep.cli.jobs import list_jobs
+
+            return list_jobs(
+                user_mode=namespace.user_mode, verbose=namespace.verbose, output=output
+            )
         if namespace.command == "status":
             from vaultkeep.cli.status import status_command
 
