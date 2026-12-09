@@ -145,10 +145,11 @@ def test_service_install_disable_and_remove_preserve_state(
     ]
     service.manage_service(job, "disable")
     assert (root / unit).exists()
-    assert calls[-1] == ("disable", "--now", unit)
+    mutations = [call for call in calls if not call[0].startswith("list-")]
+    assert mutations[-1] == ("disable", "--now", unit)
     service.manage_service(job, "remove")
     assert not (root / unit).exists()
-    assert all("exec@" not in " ".join(call) for call in calls)
+    assert all("exec@" not in " ".join(call) for call in calls if not call[0].startswith("list-"))
 
 
 def test_service_management_refuses_unmanaged_files(

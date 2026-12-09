@@ -339,7 +339,8 @@ def test_schedule_dispatches_global_job_selection(monkeypatch, tmp_path, user_mo
             calls.append("environment")
 
         def __getattr__(self, name):
-            def invoke(path, *, runtime_params):
+            def invoke(path, *, runtime_params, force=None):
+                assert force is (False if name in ("disable", "remove") else None)
                 calls.append((name, path, runtime_params))
                 return "status or next run"
 
@@ -377,7 +378,8 @@ def test_schedule_remove_failure_has_no_success_message(monkeypatch, tmp_path, c
         def require_environment(self):
             pass
 
-        def remove(self, path, *, runtime_params):
+        def remove(self, path, *, runtime_params, force):
+            assert not force
             raise TimerError("Cannot verify timer ownership registry")
 
     monkeypatch.setattr(commands, "TimerManager", Manager)
@@ -419,8 +421,9 @@ def test_bulk_schedules_need_no_job_config(monkeypatch, action):
             calls.append("validate")
             return ()
 
-        def sync(self, *, dry_run):
+        def sync(self, *, dry_run, force):
             assert dry_run
+            assert not force
             calls.append("sync")
             return ()
 

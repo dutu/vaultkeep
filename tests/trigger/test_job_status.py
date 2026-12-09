@@ -231,6 +231,7 @@ def test_unknown_outcome_warns_until_a_later_trigger_attempt_succeeds(
     assert main(args) == 0
     human = " ".join(capsys.readouterr().out.split())
     assert "Health WARNING" in human
+    assert "Latest Trigger attempt UNKNOWN" in human
     assert f"Issue {issue['message']}" in human
     assert f"Reason {issue['reason']}" in human
     assert f"Attempt {earlier.attempt_id}" in human
@@ -251,6 +252,7 @@ def test_unknown_outcome_warns_until_a_later_trigger_attempt_succeeds(
     store.write_instance(state)
     trigger = report(path)["trigger"]
     assert trigger["health"] == "OK"
+    assert trigger["latest_attempt"] == "SUCCESS"
     assert trigger["issues"] == []
     assert store.read_instance("app").attempt_summaries[0]["outcome"] == outcome.value
 

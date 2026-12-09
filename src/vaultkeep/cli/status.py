@@ -16,7 +16,7 @@ from vaultkeep.config.loader import load_document, validate_document
 from vaultkeep.config.models import JobConfig
 from vaultkeep.diagnostics import concise, duration, timestamp
 from vaultkeep.errors import ConfigurationError, TimerError, ValidationIssue
-from vaultkeep.schedule.status import schedule_status
+from vaultkeep.schedule.status import add_execution_status, schedule_status
 from vaultkeep.state.identity import job_identity_hash
 from vaultkeep.trigger.errors import TriggerError
 from vaultkeep.trigger.service import find_service
@@ -150,7 +150,11 @@ def _collect_valid_status(
             }
     if config.schedule.enabled or config.schedule.interval is not None:
         result["schedule"] = schedule_status(
-            config_path, config, user_mode=user_mode, runtime_params=parameters
+            config_path,
+            config,
+            user_mode=user_mode,
+            runtime_params=parameters,
+            latest_job_backup=result["backup"]["previous"],
         )
     return result
 
@@ -264,6 +268,7 @@ def _collect_recovery_status(
     except (TimerError, OSError) as inspection_error:
         schedule["diagnostics"].append(str(inspection_error))
         schedule["read_error"] = True
+    add_execution_status(manager, instance, schedule, result["backup"]["previous"])
     return result
 
 
@@ -357,6 +362,8 @@ def print_status(data: dict[str, Any], output: Console, *, verbose: bool = False
             )
         if trigger.get("worker"):
             rows.append(("Worker", trigger["worker"]))
+        if trigger.get("latest_attempt"):
+            rows.append(("Latest Trigger attempt", output.status(trigger["latest_attempt"])))
         for issue in trigger["issues"]:
             rows.extend([("Issue", issue["message"]), ("Reason", issue["reason"])])
             if issue.get("attempt_id"):
@@ -387,6 +394,13 @@ def print_status(data: dict[str, Any], output: Console, *, verbose: bool = False
             rows.append(("Timer enabled", "yes" if schedule["timer_enabled"] else "no"))
         if schedule["next_execution"]:
             rows.append(("Next execution", schedule["next_execution"]))
+        if schedule.get("execution"):
+            rows.append(("Execution", schedule["execution"]))
+        latest = schedule.get("latest_job_backup")
+        if latest:
+            rows.append(("Latest job backup", output.status(latest["result"])))
+            if latest.get("reason"):
+                rows.append(("Reason", concise(latest["reason"])))
         rows.extend(("Detail", concise(item)) for item in schedule["diagnostics"])
         output.fields(rows, section="Schedule")
 

@@ -49,6 +49,10 @@ class BlockedError(TriggerError):
     exit_code = EXIT_BLOCKED
 
 
+class StopBlockedError(BlockedError):
+    """A lifecycle refusal with a complete user-facing explanation."""
+
+
 class IntegrationError(TriggerError):
     """A Trigger/VaultKeep integration defect (for example malformed argv)."""
 

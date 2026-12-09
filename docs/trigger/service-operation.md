@@ -25,9 +25,12 @@ file at execution time, as described below.
 Installing Vaultkeep starts/enables no monitor. The explicit per-job `trigger install`
 command creates and enables that job's monitor; `update` refreshes and restarts it.
 `disable` and `remove` preserve recovery evidence and never stop workers.
-Monitor stop requires the installed execution identity’s free backup lock and no
-pending or unreconciled attempt or blocked recovery state. Recorded attempt
-outcomes remain available for review after the active association is cleared.
+Monitor stop requires the installed execution identity’s free backup lock, verified
+worker inactivity, and no unreconciled attempt or blocked recovery state.
+For `disable` and `remove`, a pending request or unknown latest attempt requires
+`--force`. The command cancels pending requests only after stopping the monitor
+and rechecking worker activity while holding the monitor and backup locks.
+Recorded attempt outcomes remain available for review.
 The unit persists the original job ID, effective parameters, and pinned execution hash.
 `disable` and `remove` recover that identity without reading YAML; see the
 [CLI recovery behavior](../cli.md#service-management).

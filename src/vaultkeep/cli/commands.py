@@ -223,20 +223,26 @@ def _dispatch(
                 elif namespace.action == "next":
                     print(manager.next(namespace.config, runtime_params=runtime_params))
                 elif namespace.action == "disable":
-                    manager.disable(namespace.config, runtime_params=runtime_params)
+                    manager.disable(
+                        namespace.config, runtime_params=runtime_params, force=namespace.force
+                    )
                 else:
-                    removed = manager.remove(namespace.config, runtime_params=runtime_params)
+                    removed = manager.remove(
+                        namespace.config, runtime_params=runtime_params, force=namespace.force
+                    )
                     output.fields([("Schedule remove", "OK" if removed else "NOT INSTALLED")])
                 if namespace.action in ("install", "update"):
                     output.print(f"schedule {namespace.action}: completed")
                 return 0
+            if namespace.force and namespace.action != "sync":
+                parser.error("--force is only supported for schedules sync")
             if namespace.action == "list":
                 print("\n".join(manager.list()))
             elif namespace.action == "validate":
                 for item in manager.validate_all():
                     output.print(item)
             else:
-                print("\n".join(manager.sync(dry_run=namespace.dry_run)))
+                print("\n".join(manager.sync(dry_run=namespace.dry_run, force=namespace.force)))
             return 0
     except (VaultkeepError, OSError, BackupInterrupted) as error:
         output.issue(error)

@@ -63,6 +63,18 @@ def resources(tmp_path, monkeypatch, valid_config):
 
     def inspect(unit, *, user_mode):
         assert user_mode is True
+        if unit == "vaultkeep@app.service":
+            return dict(
+                states.get(
+                    unit,
+                    {
+                        "LoadState": "loaded",
+                        "ActiveState": "inactive",
+                        "SubState": "dead",
+                        "Job": "",
+                    },
+                )
+            )
         return dict(states.get(unit, {"LoadState": "not-found"}))
 
     monkeypatch.setattr(service, "_systemctl", systemctl)
@@ -363,7 +375,8 @@ def test_unrelated_or_unverified_timer_cannot_be_disabled(resources, damage):
 
 
 @pytest.mark.parametrize("state", ["active", "orphan", "blocked", "corrupt", "blocking"])
-def test_monitor_stop_is_blocked_by_unreconciled_or_unsafe_state(resources, state):
+@pytest.mark.parametrize("options", [[], ["--force"]])
+def test_monitor_stop_is_blocked_by_unreconciled_or_unsafe_state(resources, state, options):
     invalidate(resources)
     store = StateStore(state_root(resources.config.scope))
     if state == "blocked":
@@ -382,11 +395,12 @@ def test_monitor_stop_is_blocked_by_unreconciled_or_unsafe_state(resources, stat
             )
         else:
             store.write_launch(LaunchRecord(request.attempt_id, "worker.service", utc_now()))
-    assert cli(resources, "trigger", "disable") in (2, 3)
+    assert cli(resources, "trigger", "disable", *options) in (2, 3)
     assert resources.commands == []
 
 
-def test_active_backup_lock_prevents_monitor_stop(resources):
+@pytest.mark.parametrize("options", [[], ["--force"]])
+def test_active_backup_lock_prevents_monitor_stop(resources, options, capsys):
     invalidate(resources)
     lock = JobLock(
         job_lock_path(
@@ -395,7 +409,10 @@ def test_active_backup_lock_prevents_monitor_stop(resources):
     )
     lock.acquire()
     try:
-        assert cli(resources, "trigger", "disable") == 3
+        assert cli(resources, "trigger", "disable", *options) == 3
+        error = capsys.readouterr().err
+        assert "Backup job is already running" in error
+        assert "--force" not in error
         assert resources.commands == []
     finally:
         lock.release()
@@ -559,6 +576,8 @@ def test_schedule_recovery_uses_existing_scope_and_parameter_unit_identity(
 
     def inspect(unit, **kw):
         assert kw["user_mode"] == user_mode
+        if unit == manager._unit(instance).replace(".timer", ".service"):
+            return {"LoadState": "loaded", "ActiveState": "inactive", "SubState": "dead", "Job": ""}
         assert unit == manager._unit(instance)
         return {
             "LoadState": "loaded",
@@ -613,6 +632,17 @@ def test_schedule_remove_reports_when_timer_is_already_absent(resources, capsys)
     assert resources.commands == []
     assert manager.paths.registry_path.stat().st_ino == registry_inode
     assert resources.states[resources.monitor]["ActiveState"] == "active"
+
+
+def test_schedule_status_labels_shared_backup_outcome(resources, capsys):
+    with Execution(user_workflow_paths(), "app", resources.config.scope) as execution:
+        execution.complete("created")
+    assert cli(resources, "status", "--verbose") == 0
+    status = " ".join(capsys.readouterr().out.split())
+    assert "Execution IDLE Latest job backup SUCCESS" in status
+    assert cli(resources, "status", "--json") == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["schedule"]["latest_job_backup"] == data["backup"]["previous"]
 
 
 def test_schedule_path_and_job_id_conflict_is_never_ignored(resources):

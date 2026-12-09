@@ -23,6 +23,7 @@ from vaultkeep.trigger.errors import (
     EXIT_CONFIG,
     EXIT_OK,
     SelectionError,
+    StopBlockedError,
     TriggerError,
 )
 from vaultkeep.trigger.executor import exec_worker
@@ -120,6 +121,7 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         config: TriggerConfig | Path
         if command in ("disable", "remove"):
             config = Path(args.config)
+            manage_service(config, command, force=args.force)
         else:
             full_config = _load(args)
             config = full_config
@@ -133,7 +135,7 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                         message, warning=True
                     ),
                 )
-        manage_service(config, command)
+            manage_service(config, command)
         _LOG.info("Monitor service unit: %s", service_name(config))
         Console(no_color=args.no_color).fields(
             [
@@ -141,6 +143,9 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             ]
         )
         return EXIT_OK
+    except StopBlockedError as error:
+        Console(no_color=args.no_color).issue(error)
+        return error.exit_code
     except TriggerError as error:
         Console(no_color=args.no_color).issue(f"{type(error).__name__}: {error}")
         return error.exit_code

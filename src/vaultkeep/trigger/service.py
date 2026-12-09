@@ -9,16 +9,20 @@ import stat
 import subprocess
 import tempfile
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
+from vaultkeep.automation import stop_refusal
 from vaultkeep.config.identity import JobIdentity
+from vaultkeep.diagnostics import concise
 from vaultkeep.installation import installation_path, systemd_argument
 from vaultkeep.maintenance import command_selection, require_generated
 from vaultkeep.state.identity import canonical_config_path
 from vaultkeep.trigger.config import TriggerConfig
-from vaultkeep.trigger.errors import BlockedError, ConfigurationError
+from vaultkeep.trigger.errors import BlockedError, ConfigurationError, StopBlockedError
+from vaultkeep.trigger.models import InstanceState
 from vaultkeep.trigger.paths import account_home, monitor_lock_path, validate_scope
+from vaultkeep.trigger.systemd import UnitState
 
 
 def path_scope(path: Path) -> str:
@@ -265,26 +269,112 @@ def require_monitor_identity(config: TriggerConfig, expected: str | None = None)
         )
 
 
-def _require_safe_stop(config: TriggerConfig | JobIdentity) -> None:
+def _require_inactive_workers(scope: str, action: str) -> None:
+    prefix = f"vaultkeep-trigger-exec@{scope}_"
+    pattern = f"{prefix}*.service"
+    options = ("--no-legend", "--no-pager", "--full")
+    # Check jobs first so a queued worker becoming active cannot evade both checks.
+    try:
+        jobs = _systemctl("list-jobs", *options, pattern)
+        units = _systemctl("list-units", "--all", "--plain", *options, pattern)
+    except BlockedError as error:
+        raise StopBlockedError(
+            f"Cannot {action} Trigger: unable to establish whether a worker is active. {error}"
+        ) from error
+    for line in jobs.splitlines():
+        fields = line.split()
+        if not fields:
+            continue
+        if len(fields) != 4 or not fields[0].isdecimal() or not fields[1].startswith(prefix):
+            raise StopBlockedError(
+                f"Cannot {action} Trigger: unable to verify the systemd worker job list."
+            )
+        raise StopBlockedError(f"Cannot {action} Trigger: worker {fields[1]} has a queued job.")
+    for line in units.splitlines():
+        fields = line.split()
+        if not fields:
+            continue
+        if len(fields) < 4 or not fields[0].startswith(prefix):
+            raise StopBlockedError(
+                f"Cannot {action} Trigger: unable to verify the systemd worker unit list."
+            )
+        if UnitState(fields[1], fields[2], fields[3]).is_active_or_pending():
+            raise StopBlockedError(f"Cannot {action} Trigger: worker {fields[0]} is still active.")
+
+
+def _require_safe_stop(
+    config: TriggerConfig | JobIdentity,
+    *,
+    action: str = "stop",
+    force: bool = False,
+    cancel_pending: bool = False,
+) -> None:
     from vaultkeep.trigger.paths import state_root
     from vaultkeep.trigger.state import StateStore
 
     store = StateStore(state_root(config.scope))
+    stop_action = action in ("disable", "remove")
+    if stop_action:
+        assert config.scope is not None
+        _require_inactive_workers(config.scope, action)
     # Inspect every retained instance, including orphan attempts and blocked records.
     ids = set(store.list_instance_ids()) | set(store.list_blocked_ids()) | {config.job_id}
     for attempt_id in store.list_attempt_ids():
         request = store.read_request(attempt_id)
         if request is not None:
             ids.add(request.instance_id)
-    for instance_id in ids:
+    pending: list[InstanceState] = []
+    unknown_reason = None
+    blocker = None
+    for instance_id in sorted(ids):
         state = store.read_instance(instance_id)
         blocked = store.read_blocked(instance_id)
-        activity, attempt = store.dispatch_activity(instance_id, state, blocked)
-        if blocked or attempt or activity == "pending" or (state and state.blocking_attempt_id):
-            raise BlockedError(
-                "Cannot stop monitor with active, pending or unreconciled backup/safety state; "
-                "inspect status and review Trigger recovery records before retrying"
-            )
+        if blocked:
+            blocker = f"instance {instance_id} has unreconciled recovery state. {concise(blocked)}"
+            break
+        # A frozen copy of a pending request can exist before any launch was
+        # recorded. The request itself cannot launch a worker on restart once cancelled.
+        worker_state = replace(state, pending_request=None) if state else None
+        _, attempt = store.dispatch_activity(instance_id, worker_state, None)
+        unreconciled = state and (
+            state.blocking_attempt_id or state.active_request_id or state.active_outcome_pending
+        )
+        if attempt or unreconciled:
+            blocker = f"instance {instance_id} has active or unreconciled worker state."
+            break
+        if state is None:
+            continue
+        if state.pending_request is not None:
+            pending.append(state)
+        if stop_action and instance_id == config.job_id and state.attempt_summaries:
+            latest = state.attempt_summaries[-1]
+            if latest["outcome"] == "outcome_unknown":
+                unknown_reason = "The worker stopped without recording a completion result."
+            elif latest["outcome"] == "result_unknown":
+                unknown_reason = "The worker finished without a recognizable backup result."
+    pending_reason = (
+        f"instance {pending[0].instance_id} has a pending backup request." if pending else None
+    )
+    refusal = stop_refusal(
+        force=force,
+        blocker=blocker,
+        pending=pending_reason,
+        unknown_outcome=unknown_reason,
+        allow_force=stop_action,
+    )
+    if refusal:
+        raise StopBlockedError(f"Cannot {action} Trigger: {refusal}")
+    if force and cancel_pending:
+        for state in pending:
+            assert state.pending_request is not None
+            if state.latest_request_id == state.pending_request.request_id:
+                state.latest_request_id = None
+            state.pending_request = None
+            state.pending_created_at = None
+            state.retry_not_before = None
+            state.candidate_since = None
+            state.armed = False
+            store.write_instance(state)
 
 
 def _write_service(destination: Path, content: str) -> None:
@@ -301,7 +391,9 @@ def _write_service(destination: Path, content: str) -> None:
         Path(temporary).unlink(missing_ok=True)
 
 
-def manage_service(config: TriggerConfig | JobIdentity | Path, action: str) -> None:
+def manage_service(
+    config: TriggerConfig | JobIdentity | Path, action: str, *, force: bool = False
+) -> None:
     from vaultkeep.backup.paths import user_workflow_paths
     from vaultkeep.errors import LockError
     from vaultkeep.locking import JobLock, job_lock_path
@@ -310,6 +402,10 @@ def manage_service(config: TriggerConfig | JobIdentity | Path, action: str) -> N
     source = canonical_config_path(config if isinstance(config, Path) else config.source_path)
     unit = service_name(source)
     destination = units_root() / unit
+    stop_action = action in ("disable", "remove")
+    if force and not stop_action:
+        raise ConfigurationError("--force is only supported for trigger disable and remove")
+    stop_operation = action if stop_action else "stop"
     # Serialize lifecycle commands independently of execution identity and lifetime lock.
     management = JobLock(monitor_lock_path(path_scope(source)).with_name("service.lock"))
     try:
@@ -339,7 +435,7 @@ def manage_service(config: TriggerConfig | JobIdentity | Path, action: str) -> N
                 )
                 lock.acquire()
                 locks.callback(lock.release)
-                _require_safe_stop(old)
+                _require_safe_stop(old, action=stop_operation, force=force)
                 _systemctl("disable", "--now", installed.unit)
             # A direct monitor cannot race the final safety check or unit replacement.
             locks.enter_context(MonitorLock(monitor_lock_path(path_scope(source))))
@@ -347,8 +443,10 @@ def manage_service(config: TriggerConfig | JobIdentity | Path, action: str) -> N
                 # Also exclude monitors from pre-path-lock versions during migration.
                 if installed.identity.scope != path_scope(source):
                     locks.enter_context(MonitorLock(monitor_lock_path(installed.identity.scope)))
-                _require_safe_stop(installed.identity)
-            if action in ("disable", "remove"):
+                _require_safe_stop(
+                    installed.identity, action=stop_operation, force=force, cancel_pending=True
+                )
+            if stop_action:
                 if action == "remove":
                     assert installed is not None
                     (units_root() / installed.unit).unlink()
@@ -402,6 +500,8 @@ def manage_service(config: TriggerConfig | JobIdentity | Path, action: str) -> N
                 _systemctl("daemon-reload")
             raise
     except LockError as error:
+        if stop_action:
+            raise StopBlockedError(f"Cannot {action} Trigger: {error}") from error
         raise BlockedError(
             f"Cannot manage monitor: {error}; wait for the active operation to finish"
         ) from error

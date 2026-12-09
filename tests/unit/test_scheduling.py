@@ -12,6 +12,8 @@ import pytest
 from ruamel.yaml import YAML
 
 from vaultkeep import schedule as schedule_module
+from vaultkeep.backup.paths import WorkflowPaths
+from vaultkeep.config.identity import JobIdentity
 from vaultkeep.config.models import JobConfig
 from vaultkeep.errors import ConfigurationError, TimerError
 from vaultkeep.schedule import (
@@ -225,6 +227,20 @@ def managed_timers(
     paths = TimerPaths(jobs, tmp_path / "units", tmp_path / "instances.json")
     paths.jobs_root.mkdir()
     manager = TimerManager(paths, user_mode=request.param)
+    monkeypatch.setattr(
+        manager,
+        "_workflow_paths",
+        lambda: WorkflowPaths(state_root=tmp_path / "state", lock_root=tmp_path / "locks"),
+    )
+    monkeypatch.setattr(
+        "vaultkeep.schedule.status.unit_properties",
+        lambda *_a, **_kw: {
+            "LoadState": "loaded",
+            "ActiveState": "inactive",
+            "SubState": "dead",
+            "Job": "",
+        },
+    )
     if not manager.user_mode:
         _install_templates(paths)
     commands: list[tuple[str, ...]] = []
@@ -239,7 +255,10 @@ def managed_timers(
                 f"UnitFileState={'enabled' if installed else 'disabled'}\n"
                 "ActiveState=inactive\nNextElapseUSecRealtime=\n"
             )
-        return "enabled\n" if "is-enabled" in command else ""
+        if "is-enabled" in command:
+            instance = command[-1].removeprefix("vaultkeep@").removesuffix(".timer")
+            return "enabled\n" if manager._timer_drop_in_path(instance).is_file() else "disabled\n"
+        return ""
 
     monkeypatch.setattr(manager, "_run", run)
     return manager, commands
@@ -588,6 +607,150 @@ def _sync_files(manager: TimerManager) -> dict[Path, tuple[bytes, int]]:
     if manager.paths.registry_path.exists():
         paths.append(manager.paths.registry_path)
     return {path: (path.read_bytes(), path.stat().st_mode & 0o777) for path in paths}
+
+
+@pytest.mark.parametrize("operation", ["disable", "remove", "sync-disable", "sync-remove"])
+def test_schedule_force_only_cancels_a_verified_waiting_start(
+    syncing_timers, valid_config, monkeypatch, operation
+):
+    manager, commands, _ = syncing_timers
+    valid_config["schedule"]["enabled"] = True
+    path = _save_sync_job(manager, valid_config, "app")
+    manager.install(path)
+    if operation == "sync-disable":
+        valid_config["schedule"]["enabled"] = False
+        _save_sync_job(manager, valid_config, "app")
+    elif operation == "sync-remove":
+        path.unlink()
+    monkeypatch.setattr(manager, "inspect_instance", lambda *_: {"LoadState": "loaded"})
+    timer = manager._unit("app")
+    unit = "vaultkeep@app.service"
+    override = manager._service_drop_in_path("app")
+    fragment = override if manager.user_mode else manager.paths.units_root / "vaultkeep@.service"
+    if not manager.user_mode:
+        fragment.write_text(
+            SERVICE_TEMPLATE.replace("/etc/vaultkeep/jobs", str(manager.paths.jobs_root))
+        )
+    worker = {
+        "LoadState": "loaded",
+        "ActiveState": "inactive",
+        "SubState": "dead",
+        "Job": "42",
+        "FragmentPath": str(fragment),
+        "DropInPaths": "",
+        "NeedDaemonReload": "no",
+    }
+
+    def inspect(requested, *, user_mode):
+        assert requested == unit and manager.user_mode == user_mode
+        return worker
+
+    monkeypatch.setattr("vaultkeep.schedule.status.unit_properties", inspect)
+    systemctl = manager._systemctl
+
+    def run(*args, **kwargs):
+        if args[0] == "list-jobs":
+            assert args[-1] == unit
+            return f"42 {unit} start waiting\n"
+        if args == ("cancel", "42"):
+            assert any(command[-3:] == ("disable", "--now", timer) for command in commands)
+            worker["Job"] = ""
+        return systemctl(*args, **kwargs)
+
+    monkeypatch.setattr(manager, "_systemctl", run)
+    if operation.startswith("sync-"):
+        apply = manager.sync
+    else:
+
+        def apply(*, force=False):
+            getattr(manager, operation)(path, force=force)
+
+    commands.clear()
+    before = _sync_files(manager)
+    with pytest.raises(TimerError, match=r"pending start\.\nUse --force"):
+        apply()
+    assert _sync_files(manager) == before
+    assert not any("disable" in command or "cancel" in command for command in commands)
+
+    worker.update(ActiveState="activating", SubState="start")
+    with pytest.raises(TimerError, match="backup service is active") as error:
+        apply(force=True)
+    assert "--force" not in str(error.value)
+    assert worker["Job"] == "42"
+    assert _sync_files(manager) == before
+
+    worker.update(ActiveState="inactive", SubState="dead")
+    apply(force=True)
+    assert worker["Job"] == ""
+    assert any(command[-2:] == ("cancel", "42") for command in commands)
+    assert manager._timer_drop_in_path("app").exists() == operation.endswith("disable")
+
+
+def test_schedule_unknown_outcome_uses_existing_job_lock_and_history(
+    syncing_timers, valid_config, monkeypatch
+):
+    from vaultkeep.backup.execution import Execution
+    from vaultkeep.locking import JobLock, job_lock_path
+
+    manager, commands, _ = syncing_timers
+    valid_config["schedule"]["enabled"] = True
+    path = _save_sync_job(manager, valid_config, "app")
+    manager.install(path)
+    monkeypatch.setattr(manager, "inspect_instance", lambda *_: {"LoadState": "loaded"})
+    identity = JobIdentity(path, "app", {})
+    paths = manager._workflow_paths()
+    lock = JobLock(job_lock_path(root=paths.lock_root, job_id="app", identity_hash=identity.scope))
+    lock.acquire()
+    try:
+        lock.record_execution("a" * 32)
+        with pytest.raises(TimerError, match="already running") as error:
+            manager.disable(path, force=True)
+        assert "--force" not in str(error.value)
+    finally:
+        lock.release()
+    commands.clear()
+    with pytest.raises(TimerError, match="latest backup attempt has an unknown outcome"):
+        manager.disable(path)
+    assert commands == []
+
+    manager.disable(path, force=True)
+    with Execution(paths, "app", identity.scope) as execution:
+        execution.complete("created")
+    assert manager.disable(path)
+
+
+@pytest.mark.parametrize("change", ["active", "unverifiable"])
+def test_schedule_force_rechecks_execution_after_stopping_timer(
+    syncing_timers, valid_config, monkeypatch, change
+):
+    manager, commands, _ = syncing_timers
+    valid_config["schedule"]["enabled"] = True
+    path = _save_sync_job(manager, valid_config, "app")
+    manager.install(path)
+    monkeypatch.setattr(manager, "inspect_instance", lambda *_: {"LoadState": "loaded"})
+    before = _sync_files(manager)
+    worker = {"LoadState": "loaded", "ActiveState": "inactive", "SubState": "dead", "Job": ""}
+    monkeypatch.setattr("vaultkeep.schedule.status.unit_properties", lambda *_a, **_kw: worker)
+    systemctl = manager._systemctl
+
+    def run(*args, **kwargs):
+        output = systemctl(*args, **kwargs)
+        if args == ("disable", "--now", manager._unit("app")):
+            if change == "active":
+                worker.update(ActiveState="activating", SubState="start")
+            else:
+                del worker["Job"]
+        return output
+
+    monkeypatch.setattr(manager, "_systemctl", run)
+    commands.clear()
+    with pytest.raises(
+        TimerError, match=r"backup service is active|Cannot determine queued"
+    ) as error:
+        manager.remove(path, force=True)
+    assert "--force" not in str(error.value)
+    assert _sync_files(manager) == before
+    assert not any("cancel" in command or "clean" in command for command in commands)
 
 
 @pytest.mark.parametrize("action", ["install", "update"])

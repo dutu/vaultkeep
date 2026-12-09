@@ -135,7 +135,8 @@ Inspect this section as the non-root application owner with `--user`.
 - `Health` reports `OK`, `WARNING`, or `UNKNOWN` independently of enablement.
   The latest recorded Trigger attempt determines any outcome warning. A newer
   successful Trigger attempt clears an earlier failure or unknown outcome from
-  current health. Monitor and dispatch problems are evaluated separately. For a
+  current health. **Latest Trigger attempt** shows the recorded outcome for that
+  mechanism. Monitor and dispatch problems are evaluated separately. For a
   warning about an attempt, status shows the issue and reason. Verbose status
   includes the attempt ID and when the outcome was recorded, when available.
 - Diagnostics retain rejected submissions, final-recheck blocks, uncertain dispatches,
@@ -151,10 +152,11 @@ See [Trigger recovery](trigger/recovery.md) and [troubleshooting](trigger/troubl
 
 Shown when scheduling is configured with an interval or enabled. It reports configured
 enablement, installed timer information, timer health, actual systemd enablement,
-and the next execution when the manager provides one. It uses bounded `systemctl show`
-queries, without full service-status output or timer-management operations. A failed
-timer is a scheduler problem, separate from the backup result. No countdown is
-invented when there is no scheduled next execution.
+and the next execution when the manager provides one. For installed timers it
+also shows whether the backup service is idle, pending, running, or unknown.
+**Latest job backup** comes from the existing execution history for the selected
+job and parameters. It can reflect a manual, scheduled, or triggered execution.
+A failed timer is a scheduler problem, separate from the last backup result.
 
 `schedule next` remains available for a standalone next-run query; schedule lifecycle
 actions remain `install`, `update`, `disable`, and `remove`.
@@ -170,7 +172,7 @@ The human report and JSON use the same collected interpretation. The JSON object
 | `configuration` | `status` (`VALID` or `INVALID`) and `errors`, each with `path` and `message`. |
 | `backup` | Always present: `activity`, `current`, `previous`, and `diagnostics`. |
 | `trigger` | Present when configured/retained or during user-mode recovery inspection; enablement, monitor and application state, dispatch and diagnostics. |
-| `schedule` | Present when configured or during recovery inspection; enablement, `timer`, `installed`, `health`, `timer_enabled`, `next_execution`, and diagnostics. |
+| `schedule` | Present when configured or during recovery inspection. Includes timer state, service `execution` when inspected, `latest_job_backup`, and diagnostics. |
 
 `backup.current` is null without verified live progress. Otherwise it contains
 `execution_id`, `phase`, `started_at`, `phase_started_at`, `phase_elapsed_seconds`,
@@ -185,7 +187,7 @@ Verbose and debug reports can add `backup.details`, `backup.diagnostic_tail`, an
 
 Trigger fields include `enabled`, `monitor`, `monitor_updated_seconds_ago`,
 `application`, `application_detail`, `dispatch`, `pending_request_id`,
-`active_attempt_id`, `health`, `issues`, and `diagnostics`. Each issue has a
+`active_attempt_id`, `latest_attempt`, `health`, `issues`, and `diagnostics`. Each issue has a
 `message` and `reason`. With `--verbose`, it also includes `attempt_id` and
 `recorded_at` when available. A root-mode inspection reports
 Trigger as unknown with an instruction to inspect the owner's user-mode job.

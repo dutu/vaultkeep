@@ -25,19 +25,19 @@ vaultkeep [--user] --config <job.yaml> [--param KEY=VALUE ...] prune [--dry-run]
 vaultkeep [--user] --config <job.yaml> [--param KEY=VALUE ...] schedule install
 vaultkeep [--user] --config <job.yaml> [--param KEY=VALUE ...] schedule update
 vaultkeep [--user] --config <job.yaml> [--param KEY=VALUE ...] schedule next
-vaultkeep [--user] --config <job.yaml> [--param KEY=VALUE ...] schedule disable
-vaultkeep [--user] --config <job.yaml> [--param KEY=VALUE ...] schedule remove
+vaultkeep [--user] --config <job.yaml> [--param KEY=VALUE ...] schedule disable [--force]
+vaultkeep [--user] --config <job.yaml> [--param KEY=VALUE ...] schedule remove [--force]
 
 vaultkeep --user --config <job.yaml> [--param KEY=VALUE ...] trigger install
 vaultkeep --user --config <job.yaml> [--param KEY=VALUE ...] trigger update
-vaultkeep --user --config <job.yaml> [--param KEY=VALUE ...] trigger disable
-vaultkeep --user --config <job.yaml> [--param KEY=VALUE ...] trigger remove
+vaultkeep --user --config <job.yaml> [--param KEY=VALUE ...] trigger disable [--force]
+vaultkeep --user --config <job.yaml> [--param KEY=VALUE ...] trigger remove [--force]
 vaultkeep --user --config <job.yaml> [--param KEY=VALUE ...] trigger monitor
 
 vaultkeep [--user] jobs list [--verbose]
 vaultkeep [--user] schedules list
 vaultkeep [--user] schedules validate
-vaultkeep [--user] schedules sync [--dry-run]
+vaultkeep [--user] schedules sync [--dry-run] [--force]
 ```
 
 Job management commands and actions support `-h` or `--help` in their own position, for example
@@ -629,13 +629,13 @@ vaultkeep [--user] --config <job.yaml> schedule next
 Stop the timer without removing its Vaultkeep-managed systemd schedule file:
 
 ```text
-vaultkeep [--user] --config <job.yaml> schedule disable
+vaultkeep [--user] --config <job.yaml> schedule disable [--force]
 ```
 
 Remove, or uninstall, the timer:
 
 ```text
-vaultkeep [--user] --config <job.yaml> schedule remove
+vaultkeep [--user] --config <job.yaml> schedule remove [--force]
 ```
 
 `schedule remove` disables and stops the timer, removes the per-job systemd drop-in, reloads the appropriate systemd manager, and unregisters the timer from Vaultkeep's timer ownership registry. It does not delete the job YAML file, local job state, or backup archives.
@@ -645,9 +645,13 @@ already absent, the command prints `Schedule remove:  NOT INSTALLED` and exits
 with status 0 without changing systemd or the ownership registry.
 
 `schedule update` preserves timer enablement. `schedule disable` stops/disables
-future starts and clears persistent timer timestamps; `remove` also unregisters the
-managed instance. Neither stops a backup already running. For a temporary pause,
-use [maintenance stop/start instructions](maintenance.md#pause-and-resume-for-maintenance).
+future starts and clears persistent timer timestamps. `remove` also unregisters the
+managed instance. Both refuse active backups, active backup services, and unverifiable
+execution activity. Use `--force` when the latest job backup has an unknown outcome
+or to cancel a verified waiting service start after the timer stops. If a service
+becomes active during shutdown, the timer may already be disabled when the command
+refuses further changes. For a temporary pause, use the
+[maintenance stop/start instructions](maintenance.md#pause-and-resume-for-maintenance).
 Manual, scheduled, and triggered execution share the same per-job backup lock.
 
 `schedule disable` requires readable, well-formed YAML and a valid `job.id`, but
@@ -711,6 +715,10 @@ their persistent timestamps. Unrelated unit files and overrides are retained.
 Removal attempts timestamp cleanup even if the generated timer file is already missing;
 cleanup errors fail sync and trigger rollback.
 Use `--dry-run` to preview the actions without applying changes.
+The disable and removal steps use the same execution checks as single-job
+Schedule commands. `schedules sync --force` allows unknown outcomes and
+cancels verified waiting service starts. A cancelled start cannot be restored
+if a later step rolls back.
 
 Bulk operations use all jobs in the selected scope's jobs directory and take no
 `--config` or `--param` selection. `schedules validate` checks job configuration and
@@ -827,10 +835,17 @@ vaultkeep --user --config /original/canonical/path/job.yaml trigger remove
 
 The original application owner and canonical path must still be identifiable. If a
 symlink was removed or retargeted, use its original resolved target path. Both commands
-preserve YAML, archives, execution state, and recovery evidence and never stop workers.
-They refuse active backups, pending requests, unreconciled attempts, and blocked or
-corrupt state. Recorded attempt outcomes remain available for review and do not by
-themselves prevent service management. See [Trigger recovery](trigger/recovery.md).
+preserve YAML, archives, and attempt history. By default they refuse a pending backup
+request or an unknown outcome on the latest Trigger attempt. An older unknown
+outcome is historical once a newer attempt has a recorded outcome.
+
+Use `trigger disable --force` or `trigger remove --force` to proceed despite the
+latest unknown outcome and cancel any pending requests after verifying that the
+monitor has stopped. Active backups, active or queued workers, unverifiable worker
+state, unreconciled attempts, and blocked or corrupt state prevent both operations
+even with `--force`. If a worker appears during shutdown, the monitor may already
+be disabled when the command refuses to cancel pending work or remove the unit.
+See [Trigger recovery](trigger/recovery.md).
 For a temporary maintenance pause that preserves enablement, use
 `systemctl --user stop <monitor-unit>` directly.
 

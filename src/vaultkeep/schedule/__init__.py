@@ -11,20 +11,25 @@ import shutil
 import stat
 import subprocess
 import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from vaultkeep.application import runtime_owner
+from vaultkeep.automation import stop_refusal
+from vaultkeep.backup.paths import WorkflowPaths, user_workflow_paths
+from vaultkeep.backup.status import latest_backup_under_lock
 from vaultkeep.backup.workflow import validate_prepared_job
 from vaultkeep.config import (
     JobConfig,
     load_config,
     parse_runtime_parameters,
 )
-from vaultkeep.config.identity import load_job_identity
-from vaultkeep.errors import ConfigurationError, TimerError
+from vaultkeep.config.identity import JobIdentity, load_job_identity
+from vaultkeep.errors import ConfigurationError, LockError, TimerError
 from vaultkeep.installation import installation_path, systemd_argument
+from vaultkeep.locking import JobLock, job_lock_path
 from vaultkeep.maintenance import command_selection, require_generated
 from vaultkeep.validation import prepare_job, validate_template_semantics
 
@@ -250,9 +255,23 @@ class TimerManager:
             raise TimerError(f"Cannot stage timer validation: {error}") from error
 
     def disable(
-        self, config_path: Path, *, runtime_params: Mapping[str, str] | None = None
+        self,
+        config_path: Path,
+        *,
+        runtime_params: Mapping[str, str] | None = None,
+        force: bool = False,
     ) -> bool:
         """Stop and disable the timer, returning False if it is absent."""
+        return self._stop_managed(config_path, runtime_params, remove=False, force=force)
+
+    def _stop_managed(
+        self,
+        config_path: Path,
+        runtime_params: Mapping[str, str] | None,
+        *,
+        remove: bool,
+        force: bool,
+    ) -> bool:
         parameters = dict(runtime_params or {})
         resolved = self._managed_path(config_path)
         runtime_owner(self.user_mode, config_path=resolved)
@@ -269,9 +288,106 @@ class TimerManager:
             ) from error
         if values["LoadState"] == "not-found":
             return False
-        self._systemctl("disable", "--now", self._unit(instance))
-        self._systemctl("clean", "--what=state", self._unit(instance))
+        action = "remove" if remove else "disable"
+        with self._stop_lock(identity):
+            self._check_stop(instance, identity, action=action, force=force)
+            self._stop_timer(instance, identity, action=action, force=force)
+            if remove:
+                self._set_sync_file(self._timer_drop_in_path(instance), None)
+                self._set_sync_file(self._service_drop_in_path(instance), None)
+                self._daemon_reload()
+                self._unregister(instance)
         return True
+
+    def _workflow_paths(self) -> WorkflowPaths:
+        return user_workflow_paths() if self.user_mode else WorkflowPaths()
+
+    @contextmanager
+    def _stop_lock(self, identity: JobIdentity) -> Iterator[None]:
+        lock = JobLock(
+            job_lock_path(
+                root=self._workflow_paths().lock_root,
+                job_id=identity.job_id,
+                identity_hash=identity.scope,
+            )
+        )
+        try:
+            lock.acquire()
+        except (LockError, OSError) as error:
+            raise TimerError(f"Cannot manage Schedule for {identity.job_id}: {error}") from error
+        try:
+            yield
+        finally:
+            lock.release()
+
+    def _check_stop(
+        self, instance: str, identity: JobIdentity, *, action: str, force: bool
+    ) -> str | None:
+        from vaultkeep.schedule.status import service_execution
+
+        try:
+            activity, job, service = service_execution(self, instance)
+        except TimerError as error:
+            raise TimerError(f"Cannot {action} Schedule {instance}: {error}") from error
+        blocker = "the backup service is active." if activity == "RUNNING" else None
+        if job:
+            owned_service = self._service_drop_in_path(instance)
+            fragment = (
+                owned_service if self.user_mode else self.paths.units_root / "vaultkeep@.service"
+            )
+            drop_ins = str(owned_service) if not self.user_mode and owned_service.is_file() else ""
+            if (
+                service.get("FragmentPath") != str(fragment)
+                or service.get("DropInPaths") != drop_ins
+                or service.get("NeedDaemonReload") != "no"
+                or not self._service_matches_job(
+                    owned_service if self.user_mode or drop_ins else fragment,
+                    identity,
+                    instance,
+                    template=not self.user_mode and not drop_ins,
+                )
+            ):
+                blocker = "the backup service ownership is unverified."
+        previous = latest_backup_under_lock(self._workflow_paths(), identity.job_id, identity.scope)
+        refusal = stop_refusal(
+            force=force,
+            blocker=blocker,
+            pending="the backup service has a pending start." if job else None,
+            unknown_outcome=(
+                previous.get("reason") or "Backup completion could not be verified."
+                if previous and previous["result"] == "UNKNOWN"
+                else None
+            ),
+        )
+        if refusal:
+            raise TimerError(f"Cannot {action} Schedule {instance}: {refusal}")
+        return job
+
+    def _service_matches_job(
+        self, path: Path, identity: JobIdentity, instance: str, *, template: bool
+    ) -> bool:
+        try:
+            if not stat.S_ISREG(path.lstat().st_mode):
+                return False
+            content = path.read_text(encoding="utf-8")
+            if template:
+                # Expand only the shared template's instance specifier.
+                content = re.sub(r"(?<!%)%i", instance, content)
+            source, parameters = command_selection(content, monitor=False, user=self.user_mode)
+            return source.resolve() == identity.source_path and parameters == identity.params
+        except (OSError, UnicodeError, ValueError):
+            return False
+
+    def _stop_timer(
+        self, instance: str, identity: JobIdentity, *, action: str, force: bool
+    ) -> None:
+        self._systemctl("disable", "--now", self._unit(instance))
+        job = self._check_stop(instance, identity, action=action, force=force)
+        if job is not None:
+            self._systemctl("cancel", job)
+            if self._check_stop(instance, identity, action=action, force=force) is not None:
+                raise TimerError(f"Cannot {action} Schedule {instance}: a start is still pending.")
+        self._systemctl("clean", "--what=state", self._unit(instance))
 
     def inspect_instance(
         self, config_path: Path, instance: str, parameters: Mapping[str, str]
@@ -338,31 +454,16 @@ class TimerManager:
             )
         return values
 
-    def remove(self, config_path: Path, *, runtime_params: Mapping[str, str] | None = None) -> bool:
+    def remove(
+        self,
+        config_path: Path,
+        *,
+        runtime_params: Mapping[str, str] | None = None,
+        force: bool = False,
+    ) -> bool:
         """Remove the timer and return whether it was installed."""
-        parameters = dict(runtime_params or {})
-        config = self._load_managed(config_path, require_enabled=False, runtime_params=parameters)
-        instance = self._instance_id(config_path, config.job.id, parameters)
-        if not self.disable(config_path, runtime_params=parameters):
-            return False
-        if self.user_mode:
-            for unit_file in (
-                self._timer_drop_in_path(instance),
-                self._service_drop_in_path(instance),
-            ):
-                if unit_file.exists():
-                    unit_file.unlink()
-        else:
-            for drop_in in (
-                self._timer_drop_in_path(instance),
-                self._service_drop_in_path(instance),
-            ):
-                if drop_in.exists():
-                    drop_in.unlink()
-                    drop_in.parent.rmdir()
-        self._daemon_reload()
-        self._unregister(instance)
-        return True
+        self._load_managed(config_path, require_enabled=False, runtime_params=runtime_params)
+        return self._stop_managed(config_path, runtime_params, remove=True, force=force)
 
     def next(self, config_path: Path, *, runtime_params: Mapping[str, str] | None = None) -> str:
         parameters = dict(runtime_params or {})
@@ -394,11 +495,12 @@ class TimerManager:
         self._run(("systemd-analyze", "calendar", rendered.on_calendar))
         return rendered
 
-    def sync(self, *, dry_run: bool = False) -> tuple[str, ...]:
+    def sync(self, *, dry_run: bool = False, force: bool = False) -> tuple[str, ...]:
         """Plan the whole synchronization, then apply it with rollback on failure."""
         planned: list[str] = []
         changes: list[_SyncChange] = []
-        deleted: list[str] = []
+        deleted: dict[str, JobIdentity] = {}
+        stop_targets: dict[str, JobIdentity] = {}
         for config_path, config, parameters in self._managed_jobs(deleted=deleted):
             if parameters is None:
                 planned.append(f"skip {config.job.id}: {_UNINSTALLED_PARAMETERS}")
@@ -407,6 +509,7 @@ class TimerManager:
             action = "update" if self._timer_drop_in_path(instance).is_file() else "create"
             if not config.schedule.enabled:
                 action = "disable"
+                stop_targets[instance] = JobIdentity(config_path, config.job.id, parameters)
             planned.append(f"{action} {instance}")
             changes.append(
                 _SyncChange(
@@ -424,11 +527,16 @@ class TimerManager:
             planned.append(f"remove {instance}")
             changes.append(_SyncChange("remove", instance))
         if not dry_run and changes:
-            self._apply_sync(changes)
+            self._apply_sync(changes, stop_targets=stop_targets | deleted, force=force)
         return tuple(planned)
 
     def _apply_sync(
-        self, changes: list[_SyncChange], *, operation: str = "synchronization"
+        self,
+        changes: list[_SyncChange],
+        *,
+        operation: str = "synchronization",
+        stop_targets: Mapping[str, JobIdentity] | None = None,
+        force: bool = False,
     ) -> None:
         registry = self._registry()
         files = {self.paths.registry_path}
@@ -458,19 +566,51 @@ class TimerManager:
         except OSError as error:
             raise TimerError(f"Cannot snapshot schedules before sync: {error}") from error
 
+        stopping: dict[str, JobIdentity] = {}
+        with ExitStack() as locks:
+            for change in changes:
+                instance = change.instance
+                if change.action not in ("disable", "remove"):
+                    continue
+                if (
+                    instance not in registry
+                    and not self._timer_drop_in_path(instance).is_file()
+                    and not any(states[instance])
+                ):
+                    continue
+                if instance not in registry or stop_targets is None:
+                    raise TimerError(
+                        f"Cannot verify timer ownership registry for {self._unit(instance)}"
+                    )
+                identity = stop_targets[instance]
+                locks.enter_context(self._stop_lock(identity))
+                self._check_stop(instance, identity, action=change.action, force=force)
+                stopping[instance] = identity
+            self._commit_sync(
+                changes, registry, snapshots, states, stopping, operation, force=force
+            )
+
+    def _commit_sync(
+        self,
+        changes: list[_SyncChange],
+        registry: dict[str, str],
+        snapshots: dict[Path, tuple[bytes, int] | None],
+        states: dict[str, tuple[bool, bool]],
+        stopping: Mapping[str, JobIdentity],
+        operation: str,
+        *,
+        force: bool,
+    ) -> None:
         touched: dict[str, tuple[bool, bool]] = {}
         try:
             for change in changes:
                 instance = change.instance
                 touched[instance] = states[instance]
                 if change.action in ("disable", "remove"):
-                    if (
-                        change.action == "remove"
-                        or self._timer_drop_in_path(instance).is_file()
-                        or any(states[instance])
-                    ):
-                        self._systemctl("disable", "--now", self._unit(instance))
-                        self._systemctl("clean", "--what=state", self._unit(instance))
+                    if instance in stopping:
+                        self._stop_timer(
+                            instance, stopping[instance], action=change.action, force=force
+                        )
                     if change.action == "remove":
                         self._set_sync_file(self._timer_drop_in_path(instance), None)
                         self._set_sync_file(self._service_drop_in_path(instance), None)
@@ -626,7 +766,7 @@ class TimerManager:
         return tuple(validated)
 
     def _managed_jobs(
-        self, *, deleted: builtins.list[str] | None = None
+        self, *, deleted: dict[str, JobIdentity] | None = None
     ) -> builtins.list[tuple[Path, JobConfig, dict[str, str] | None]]:
         """Resolve all saved selections before any bulk operation changes timers."""
         runtime_owner(self.user_mode)
@@ -647,7 +787,7 @@ class TimerManager:
                     and not config_path.is_symlink()
                     and self._instance_id(config_path, config_path.stem, parameters) == instance
                 ):
-                    deleted.append(instance)
+                    deleted[instance] = JobIdentity(config_path, config_path.stem, parameters)
                     continue
                 raise TimerError(
                     f"Registered timer configuration is not a managed job: {config_path}"

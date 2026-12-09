@@ -123,8 +123,17 @@ def create_parser() -> argparse.ArgumentParser:
         ("disable", "stop and disable this job's timer"),
         ("remove", "remove this job's timer; preserve backups and state"),
     ):
-        actions.add_parser(action, help=help_text)
+        operation = actions.add_parser(action, help=help_text)
+        if action in ("disable", "remove"):
+            operation.add_argument(
+                "--force",
+                action="store_true",
+                help="allow unknown outcomes and cancel queued starts",
+            )
     schedules = commands.add_parser("schedules", help="manage schedules across all jobs")
     schedules.add_argument("action", choices=("list", "sync", "validate"))
     schedules.add_argument("--dry-run", action="store_true")
+    schedules.add_argument(
+        "--force", action="store_true", help="allow overrides during schedules sync"
+    )
     return parser

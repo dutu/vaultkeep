@@ -19,6 +19,12 @@ def configure_parser(parser: argparse.ArgumentParser) -> None:
         ("disable", "stop and disable this job's monitor; workers keep running"),
         ("remove", "remove this job's monitor service; preserve recovery state"),
     ):
-        commands.add_parser(action, help=help_text)
+        command = commands.add_parser(action, help=help_text)
+        if action in ("disable", "remove"):
+            command.add_argument(
+                "--force",
+                action="store_true",
+                help="allow an unknown outcome and cancel pending work when no worker is active",
+            )
     worker = commands.add_parser("exec-worker", help="internal worker service entry point")
     worker.add_argument("attempt_id")

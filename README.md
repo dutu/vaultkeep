@@ -295,6 +295,10 @@ vaultkeep --user --config "$job_config" trigger disable
 vaultkeep --user --config "$job_config" trigger remove
 ```
 
+Pass `--force` to a Schedule or Trigger `disable` or `remove` command to accept an
+unknown latest outcome or cancel pending work. Active or unverifiable execution
+blocks the operation. [Schedule management](docs/cli.md#configure-a-job-timer) · [Trigger management](docs/cli.md#service-management)
+
 Both preserve YAML, archives and state; neither stops running backups. Schedule disable clears persistent timer timestamps. Trigger may refuse unsafe stops. Do not proceed until removal succeeds and all active or queued work has finished.
 
 To retire the job completely, move its YAML out of the jobs directory (or delete it if no longer needed). Keep the configuration and original encryption passphrases for recovery. Manual-only jobs need no automation removal. Do not delete backup archives or recovery evidence as part of job removal.

@@ -25,10 +25,18 @@ from vaultkeep.trigger.state import StateStore
 from vaultkeep.trigger.systemd import RealSystemdController, UnitState
 
 
-def _latest_attempt_issues(state: InstanceState, *, verbose: bool) -> list[dict[str, Any]]:
+def _latest_attempt_status(state: InstanceState, *, verbose: bool) -> dict[str, Any]:
     if not state.attempt_summaries:
-        return []
+        return {"latest_attempt": None, "issues": []}
     summary = state.attempt_summaries[-1]
+    outcome = summary["outcome"]
+    label = {
+        "created": "SUCCESS",
+        "backup_failed": "FAILED",
+        "integration_error": "FAILED",
+        "outcome_unknown": "UNKNOWN",
+        "result_unknown": "UNKNOWN",
+    }.get(outcome, outcome.upper())
     descriptions = {
         "outcome_unknown": (
             "The latest Trigger backup attempt has an unknown outcome",
@@ -51,9 +59,9 @@ def _latest_attempt_issues(state: InstanceState, *, verbose: bool) -> list[dict[
             "Trigger encountered an error while starting or running the worker.",
         ),
     }
-    description = descriptions.get(summary["outcome"])
+    description = descriptions.get(outcome)
     if description is None:
-        return []
+        return {"latest_attempt": label, "issues": []}
     message, default_reason = description
     reason = summary.get("reason")
     if not reason or reason == "worker is absent and no completion evidence was recorded":
@@ -61,7 +69,7 @@ def _latest_attempt_issues(state: InstanceState, *, verbose: bool) -> list[dict[
     issue: dict[str, Any] = {"message": message, "reason": concise(reason)}
     if verbose:
         issue.update(attempt_id=summary["attempt_id"], recorded_at=summary.get("recorded_at"))
-    return [issue]
+    return {"latest_attempt": label, "issues": [issue]}
 
 
 def trigger_health(status: Mapping[str, Any]) -> str:
@@ -141,9 +149,7 @@ def recovery_status(
                 state_directory=str(state_root(identity.scope)),
             )
             if installed.legacy:
-                result["diagnostics"].append(
-                    "Legacy Trigger service; run trigger update to migrate"
-                )
+                result["diagnostics"].append("Legacy Trigger service name detected")
             result["enabled"] = values["UnitFileState"] in ("enabled", "enabled-runtime")
             result["monitor"] = (
                 "RESTARTING"
@@ -170,8 +176,7 @@ def recovery_status(
             # poll interval. ActiveState alone is not a monitor health claim.
             result["monitor"] = "UNKNOWN"
             result["diagnostics"].append(
-                "Monitor process is active; validate YAML and monitor freshness "
-                "before trusting health"
+                "The monitor process is active, but its health could not be verified"
             )
         activity, attempt = store.dispatch_activity(identity.job_id, state, blocked)
         result["dispatch"] = "BLOCKED" if blocked else activity.upper()
@@ -179,7 +184,7 @@ def recovery_status(
         if blocked:
             result["diagnostics"].append(blocked)
         if state is not None:
-            result["issues"] = _latest_attempt_issues(state, verbose=verbose)
+            result.update(_latest_attempt_status(state, verbose=verbose))
     except (TriggerError, OSError) as error:
         result["diagnostics"].append(str(error))
         result["read_error"] = True
@@ -275,7 +280,7 @@ def trigger_status(
             result["details"]["desired_params"] = config.params
             result["monitor"] = "UPDATE REQUIRED"
             result["diagnostics"].append(
-                "Installed execution identity differs or uses legacy naming; run trigger update"
+                "Installed execution identity differs from the configuration or uses legacy naming"
             )
             return result
         store = StateStore(state_root(config.scope))
@@ -332,14 +337,10 @@ def trigger_status(
             updated = parse_utc(state.last_monitor_update) if state else None
             if age is None or age > 2 * config.poll_seconds:
                 monitor = "UNKNOWN"
-                diagnostics.append("Monitor updates stale or unavailable; check monitor journal")
+                diagnostics.append("Monitor updates are stale or unavailable")
             elif started is None or updated is None or updated < started:
                 monitor = "UNKNOWN"
-                diagnostics.append("Awaiting current-session monitor update; check monitor journal")
-        if monitor in ("STOPPED", "FAILED", "NOT INSTALLED") and config.enabled_instances():
-            diagnostics.append(
-                "Check monitor service and journal; install after validation if missing"
-            )
+                diagnostics.append("Awaiting an update from the current monitor session")
         result["monitor"] = monitor
         result["dispatch"] = activity.upper()
         result["active_attempt_id"] = attempt_id
@@ -365,7 +366,7 @@ def trigger_status(
             and state
             and state.config_fingerprint != instance.fingerprint()
         ):
-            diagnostics.append("Configuration changed; validate and update monitor")
+            diagnostics.append("The monitor state reflects an earlier configuration")
         if state is None:
             diagnostics.append("No monitoring state recorded")
         if state and state.pending_request:
@@ -374,7 +375,7 @@ def trigger_status(
                 state.rejection.request_id == state.pending_request.request_id
                 and state.rejection.consecutive
             ):
-                diagnostics.append("Submission rejected; check worker installation and permissions")
+                diagnostics.append("The systemd manager rejected the worker start")
         if attempt_id:
             receipt = _receipt(store, attempt_id, config.job_id)
             request = store.read_request(attempt_id)
@@ -400,9 +401,7 @@ def trigger_status(
             else:
                 worker = RealSystemdController().unit_state(unit_name_for(attempt_id, config.scope))
                 result["worker"] = _worker_status(worker)
-                diagnostics.append(
-                    "Dispatch outcome awaits reconciliation; check monitor and worker journal"
-                )
+                diagnostics.append("The worker outcome is awaiting reconciliation")
             launch = store.read_launch(attempt_id)
             if launch:
                 if launch.attempt_id != attempt_id:
@@ -419,8 +418,7 @@ def trigger_status(
                 )
                 if receipt and receipt.outcome.value != summary["outcome"]:
                     raise StateError("contradictory completion outcomes")
-            issues = _latest_attempt_issues(state, verbose=verbose)
-            result["issues"] = issues
+            result.update(_latest_attempt_status(state, verbose=verbose))
             if state.attempt_summaries:
                 last = state.attempt_summaries[-1]
                 deferred = last["outcome"] == "deferred"
@@ -428,7 +426,7 @@ def trigger_status(
                     diagnostics.append("Previous dispatch DEFERRED; job lock was held")
                     if last.get("reason"):
                         diagnostics.append(concise(last["reason"]))
-                if issues or deferred:
+                if result["issues"] or deferred:
                     log = store.log_path(last["attempt_id"])
                     if log.is_file():
                         result["log_path"] = str(log)

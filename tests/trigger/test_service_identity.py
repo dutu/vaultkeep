@@ -38,13 +38,19 @@ class Manager:
         self.after_stop = None
         self.external = {}
         self.active = set()
+        self.worker_units = ""
+        self.worker_jobs = ""
 
     def __call__(self, *args):
         self.calls.append(args)
-        if args[0].startswith("list-"):
-            return "\n".join(f"{unit} disabled" for unit in self.external)
         if self.fail and self.fail(args):
             raise BlockedError(f"injected systemd failure: {args[0]}")
+        if args[0] == "list-unit-files":
+            return "\n".join(f"{unit} disabled" for unit in self.external)
+        if args[0] == "list-units":
+            return self.worker_units
+        if args[0] == "list-jobs":
+            return self.worker_jobs
         if args[0] == "disable":
             self.active.discard(args[-1])
             if self.after_stop:
@@ -177,7 +183,10 @@ def test_lifecycle_uses_installed_identity_without_loading_yaml(installation, le
     assert main(["--user", "--config", str(job.source_path), "trigger", action]) == 0
     assert path.exists() == (action == "disable")
     assert evidence(job) == before
-    assert all("exec@" not in " ".join(args) for args in manager.calls)
+    assert all("exec@" not in " ".join(args) for args in manager.mutations())
+    probes = [args for args in manager.calls if "vaultkeep-trigger-exec@" in args[-1]]
+    assert [args[0] for args in probes] == ["list-jobs", "list-units"] * 2
+    assert all(args[-1] == f"vaultkeep-trigger-exec@{job.scope}_*.service" for args in probes)
 
 
 @pytest.mark.parametrize("action", ["update", "disable", "remove"])
@@ -198,7 +207,7 @@ def test_old_execution_lock_blocks_changes_even_after_yaml_identity_changes(
     )
     lock.acquire()
     try:
-        with pytest.raises(BlockedError, match="active operation"):
+        with pytest.raises(BlockedError, match="Backup job is already running"):
             service.manage_service(changed(job), action)
     finally:
         lock.release()
@@ -240,9 +249,9 @@ def test_identity_transition_preserves_unresolved_old_evidence(installation, kin
 
 
 @pytest.mark.parametrize("action", ["disable", "remove", "update"])
-@pytest.mark.parametrize("later_success", [False, True])
-def test_recorded_unknown_attempt_does_not_block_service_management(
-    installation, action, later_success
+@pytest.mark.parametrize("later_outcome", [None, "created", "backup_failed"])
+def test_latest_unknown_attempt_requires_force_for_disable_or_remove(
+    installation, action, later_outcome
 ):
     job, manager = installation
     service.manage_service(job, "install")
@@ -250,7 +259,9 @@ def test_recorded_unknown_attempt_does_not_block_service_management(
     state = InstanceState(instance_id=job.job_id)
     request = make_request(job.instances[0])
     store.write_request(request)
-    store.write_launch(LaunchRecord(request.attempt_id, "worker.service", utc_now()))
+    worker = unit_name_for(request.attempt_id, job.scope)
+    store.write_launch(LaunchRecord(request.attempt_id, worker, utc_now()))
+    manager.worker_units = f"{worker} loaded failed failed Worker\n"
     state.attempt_summaries = [
         {
             "attempt_id": request.attempt_id,
@@ -258,25 +269,101 @@ def test_recorded_unknown_attempt_does_not_block_service_management(
             "outcome": "outcome_unknown",
         }
     ]
-    if later_success:
+    if later_outcome is not None:
         later = make_request(job.instances[0])
         state.attempt_summaries.append(
             {
                 "attempt_id": later.attempt_id,
                 "request_id": later.request_id,
-                "outcome": "created",
+                "outcome": later_outcome,
             }
         )
     store.write_instance(state)
     before = evidence(job)
     manager.calls.clear()
 
-    service.manage_service(changed(job) if action == "update" else job.source_path, action)
+    force = action != "update" and later_outcome is None
+    if force:
+        with pytest.raises(BlockedError, match=r"unknown outcome\.\n.*\nUse --force"):
+            service.manage_service(job.source_path, action)
+        assert manager.mutations() == []
+    selection = changed(job) if action == "update" else job.source_path
+    service.manage_service(selection, action, force=force)
 
     unit = service.service_name(job)
     assert ("disable", "--now", unit) in manager.mutations()
     assert (manager.root / unit).exists() == (action != "remove")
     assert evidence(job) == before
+
+
+@pytest.mark.parametrize("action", ["disable", "remove"])
+def test_force_cancels_pending_only_after_monitor_stops(installation, action, capsys):
+    job, manager = installation
+    service.manage_service(job, "install")
+    store = StateStore(state_root(job.scope))
+    request = make_request(job.instances[0])
+    store.write_request(request)
+    store.write_instance(
+        InstanceState(
+            instance_id=job.job_id,
+            latest_request_id=request.request_id,
+            pending_request=replace(request, attempt_id=""),
+            armed=True,
+            retry_not_before=utc_now(),
+        )
+    )
+    before = evidence(job)
+    manager.calls.clear()
+    args = ["--user", "--config", str(job.source_path), "trigger", action]
+
+    assert main(args) == 3
+    error = capsys.readouterr().err
+    assert f"FAILED: Cannot {action} Trigger:" in error
+    assert "pending backup request" in error and "Use --force" in error
+    assert manager.mutations() == []
+    assert evidence(job) == before
+
+    def check_pending_at_shutdown():
+        assert store.read_instance(job.job_id).pending_request is not None
+
+    manager.after_stop = check_pending_at_shutdown
+    assert main([*args, "--force"]) == 0
+    final = store.read_instance(job.job_id)
+    assert final.pending_request is None
+    assert final.latest_request_id is None and final.retry_not_before is None
+    assert not final.armed
+    assert store.read_request(request.attempt_id) == request
+    assert store.read_launch(request.attempt_id) is None
+
+
+@pytest.mark.parametrize("worker", ["active", "queued", "unverifiable", "started_during_stop"])
+def test_force_never_cancels_pending_while_worker_may_run(installation, worker):
+    job, manager = installation
+    service.manage_service(job, "install")
+    store = StateStore(state_root(job.scope))
+    request = make_request(job.instances[0])
+    store.write_instance(
+        InstanceState(instance_id=job.job_id, pending_request=replace(request, attempt_id=""))
+    )
+    unit = unit_name_for(request.attempt_id, job.scope)
+    if worker == "active":
+        manager.worker_units = f"{unit} loaded activating start Worker\n"
+    elif worker == "queued":
+        manager.worker_jobs = f"1 {unit} start waiting\n"
+    elif worker == "unverifiable":
+        manager.fail = lambda args: args[0] == "list-jobs"
+    else:
+        manager.after_stop = lambda: setattr(manager, "worker_jobs", f"1 {unit} start waiting\n")
+    before = evidence(job)
+    manager.calls.clear()
+
+    with pytest.raises(BlockedError, match=r"Cannot remove Trigger: .*worker") as error:
+        service.manage_service(job.source_path, "remove", force=True)
+    assert "--force" not in str(error.value)
+    assert (manager.root / service.service_name(job)).exists()
+    assert evidence(job) == before
+    if worker != "started_during_stop":
+        assert manager.mutations() == []
 
 
 def test_stop_rechecks_state_written_during_shutdown(installation):

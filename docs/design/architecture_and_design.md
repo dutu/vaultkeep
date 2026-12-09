@@ -2017,6 +2017,14 @@ The generated timer is inspectable through standard systemd tools. `systemd-anal
 
 `schedule disable` stops and disables the instance, clears its persistent timestamp so intentional downtime does not produce a catch-up activation, and retains its Vaultkeep-owned drop-in.
 
+Schedule and Trigger share the stop decision for active or unverifiable execution,
+pending work, and an unknown latest outcome. Schedule takes the selected job's
+existing backup lock and checks the corresponding systemd service. It rechecks
+after stopping the timer and cancels only a verified waiting start when forced.
+The outcome comes from shared job execution history, with no Schedule-specific
+recovery records. Bulk sync preflights its disable and removal targets before
+applying the plan and holds their backup locks through apply and rollback.
+
 `schedule remove` performs these operations:
 
 1. stop and disable the timer;
@@ -2035,7 +2043,7 @@ The generated timer is inspectable through standard systemd tools. `systemd-anal
 - never modify unrelated units;
 - support `--dry-run`.
 
-Synchronization uses a plan-then-apply transaction. Any invalid job or ownership-registry error aborts before file or systemd state changes. During apply, drop-ins and the ownership registry use atomic replacement. A failed apply, including interruption with Ctrl-C, restores the previous generated files and registry, reloads systemd, restores timer enabled and active states, and exits with timer-management failure. Restoration continues after individual rollback errors and reports any incomplete rollback. Persistent timestamps cleared during apply are not restored. Deleted registered instances undergo disable and timestamp cleanup even when their generated timer file is absent; cleanup failures abort apply and trigger rollback.
+Synchronization uses a plan-then-apply transaction. An invalid job, ownership-registry error, or stop preflight refusal aborts before file or systemd state changes. During apply, drop-ins and the ownership registry use atomic replacement. A failed apply, including interruption with Ctrl-C, restores the previous generated files and registry, reloads systemd, restores timer enabled and active states, and exits with timer-management failure. Restoration continues after individual rollback errors and reports any incomplete rollback. Cleared persistent timestamps and cancelled start jobs cannot be restored. Deleted registered instances undergo disable and timestamp cleanup even when their generated timer file is absent. Cleanup failures abort apply and trigger rollback.
 
 `schedules list` displays each selected job instance's enabled setting, managed-file installed state, systemd active state, next trigger, and configuration drift. Drift compares generated files and timer enablement with the job configuration and detects active timers for disabled jobs. Disabled jobs retain their preceding timer files, so their calendar is not compared. Operator-owned overrides are outside this comparison. Missing next triggers display as `n/a`; unavailable or incomplete systemd inspection fails the command. Listing never changes files or systemd state. Bulk commands report uninstalled parameterized templates as skipped, as described in the [CLI reference](../cli.md#manage-all-job-timers).
 
