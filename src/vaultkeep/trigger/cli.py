@@ -136,12 +136,14 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                     ),
                 )
             manage_service(config, command)
-        _LOG.info("Monitor service unit: %s", service_name(config))
-        Console(no_color=args.no_color).fields(
-            [
-                (f"Trigger {command}", "OK"),
-            ]
-        )
+        unit = service_name(config)
+        output = Console(no_color=args.no_color)
+        if command == "install":
+            output.fields([("Trigger install", "completed")])
+            output.print(f"  Monitor service: {unit}")
+        else:
+            _LOG.info("Monitor service unit: %s", unit)
+            output.fields([(f"Trigger {command}", "OK")])
         return EXIT_OK
     except StopBlockedError as error:
         Console(no_color=args.no_color).issue(error)

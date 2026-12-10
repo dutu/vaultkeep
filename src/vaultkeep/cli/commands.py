@@ -217,9 +217,15 @@ def _dispatch(
             manager.require_environment()
             if namespace.command == "schedule":
                 if namespace.action == "install":
-                    manager.install(namespace.config, runtime_params=runtime_params)
+                    timer, service = manager.install(
+                        namespace.config, runtime_params=runtime_params
+                    )
+                    output.print(f"Schedule install: {output.status('completed')}")
+                    output.print(f"  Timer: {timer}")
+                    output.print(f"  Backup service: {service}")
                 elif namespace.action == "update":
                     manager.update(namespace.config, runtime_params=runtime_params)
+                    output.print("schedule update: completed")
                 elif namespace.action == "next":
                     print(manager.next(namespace.config, runtime_params=runtime_params))
                 elif namespace.action == "disable":
@@ -231,8 +237,6 @@ def _dispatch(
                         namespace.config, runtime_params=runtime_params, force=namespace.force
                     )
                     output.fields([("Schedule remove", "OK" if removed else "NOT INSTALLED")])
-                if namespace.action in ("install", "update"):
-                    output.print(f"schedule {namespace.action}: completed")
                 return 0
             if namespace.force and namespace.action != "sync":
                 parser.error("--force is only supported for schedules sync")

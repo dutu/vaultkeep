@@ -14,6 +14,7 @@ from typing import Literal, TextIO
 Level = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
 _COLORS = {
     "OK": "32",
+    "completed": "32",
     "VALID": "32",
     "INSTALLED": "32",
     "WARNING": "1;33",

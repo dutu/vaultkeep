@@ -122,12 +122,14 @@ def test_parameterized_install_derives_instance_and_writes_service_override(
     commands: list[tuple[str, ...]] = []
     monkeypatch.setattr(manager, "_run", lambda command, check=True: commands.append(command) or "")
 
-    manager.install(config_path, runtime_params={"repo": "nas-a"})
+    timer, service = manager.install(config_path, runtime_params={"repo": "nas-a"})
 
     timer_drop_ins = tuple(paths.units_root.glob("vaultkeep@app--repo-nas-a--*.timer.d"))
     service_drop_ins = tuple(paths.units_root.glob("vaultkeep@app--repo-nas-a--*.service.d"))
     assert len(timer_drop_ins) == 1
     assert len(service_drop_ins) == 1
+    assert timer_drop_ins[0].name == f"{timer}.d"
+    assert service_drop_ins[0].name == f"{service}.d"
     override = (service_drop_ins[0] / "override.conf").read_text(encoding="utf-8")
     assert f"ConditionPathExists={config_path.resolve()}" in override
     assert f"--config {config_path.resolve()} --param repo=nas-a run" in override

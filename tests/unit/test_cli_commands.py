@@ -342,6 +342,8 @@ def test_schedule_dispatches_global_job_selection(monkeypatch, tmp_path, user_mo
             def invoke(path, *, runtime_params, force=None):
                 assert force is (False if name in ("disable", "remove") else None)
                 calls.append((name, path, runtime_params))
+                if name == "install":
+                    return "vaultkeep@app.timer", "vaultkeep@app.service"
                 return "status or next run"
 
             return invoke
@@ -362,7 +364,13 @@ def test_schedule_dispatches_global_job_selection(monkeypatch, tmp_path, user_mo
         == 0
     )
     assert calls == [user_mode, "environment", (action, config, {"repo": "nas-a"})]
-    if action == "remove":
+    if action == "install":
+        assert capsys.readouterr().out == (
+            "Schedule install: completed\n"
+            "  Timer: vaultkeep@app.timer\n"
+            "  Backup service: vaultkeep@app.service\n"
+        )
+    elif action == "remove":
         assert capsys.readouterr().out == "Schedule remove:  OK\n"
 
 

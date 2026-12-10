@@ -181,7 +181,7 @@ vaultkeep --user --config "$job_config" schedule next
 vaultkeep --user --config "$job_config" validate
 ```
 
-Before installation, `Timer: NOT INSTALLED` and `SETUP INCOMPLETE` are expected; fix other failures first. Afterwards, confirm `Result: OK` and a next-run time.
+Before installation, `Timer: NOT INSTALLED` and `SETUP INCOMPLETE` are expected; fix other failures first. Installation prints `Schedule install: completed` and names the timer and backup service. Confirm `Result: OK` and a next-run time.
 
 See [schedule settings](docs/configuration.md#schedule-settings) for weekly/monthly schedules and time windows. For user jobs that must run after logout, review [lingering](docs/user-mode.md#configure-user-mode-automatic-backups).
 
@@ -201,7 +201,7 @@ vaultkeep --user --config "$job_config" status
 vaultkeep --user --config "$job_config" validate
 ```
 
-Before installation, `Monitor service: NOT INSTALLED` and `SETUP INCOMPLETE` are expected; fix other failures first. Allow the first monitor observation before expecting `Result: OK`.
+Before installation, `Monitor service: NOT INSTALLED` and `SETUP INCOMPLETE` are expected; fix other failures first. Installation prints `Trigger install:  completed` and names the monitor service. Allow the first monitor observation before expecting `Result: OK`.
 
 Start the application, confirm `Application: RUNNING`, close it normally and check for `CONFIRMING STOP`, then `HAS STOPPED` and a successful backup result. Run `verify`. A monitor started while the application is stopped must first observe it running before requesting a backup.
 

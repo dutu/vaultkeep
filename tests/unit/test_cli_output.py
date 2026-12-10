@@ -120,8 +120,11 @@ def test_trigger_lifecycle_confirmation_uses_colors(monkeypatch, action, no_colo
         )
         == 0
     )
-    status = "OK" if no_color else "\033[32mOK\033[0m"
-    assert stream.getvalue() == f"Trigger {action}:  {status}\n"
+    status = "completed" if action == "install" else "OK"
+    if not no_color:
+        status = f"\033[32m{status}\033[0m"
+    service = "  Monitor service: test.service\n" if action == "install" else ""
+    assert stream.getvalue() == f"Trigger {action}:  {status}\n{service}"
     assert calls == [action]
 
 

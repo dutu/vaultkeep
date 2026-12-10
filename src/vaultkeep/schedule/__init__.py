@@ -198,13 +198,20 @@ class TimerManager:
 
     def install(
         self, config_path: Path, *, runtime_params: Mapping[str, str] | None = None
-    ) -> RenderedSchedule:
-        return self._install_or_update(config_path, runtime_params=runtime_params, install=True)
+    ) -> tuple[str, str]:
+        """Install the schedule and return its timer and backup service names."""
+        _, instance = self._install_or_update(
+            config_path, runtime_params=runtime_params, install=True
+        )
+        return self._unit(instance), f"vaultkeep@{instance}.service"
 
     def update(
         self, config_path: Path, *, runtime_params: Mapping[str, str] | None = None
     ) -> RenderedSchedule:
-        return self._install_or_update(config_path, runtime_params=runtime_params, install=False)
+        rendered, _ = self._install_or_update(
+            config_path, runtime_params=runtime_params, install=False
+        )
+        return rendered
 
     def _install_or_update(
         self,
@@ -212,7 +219,7 @@ class TimerManager:
         *,
         runtime_params: Mapping[str, str] | None,
         install: bool,
-    ) -> RenderedSchedule:
+    ) -> tuple[RenderedSchedule, str]:
         parameters = dict(runtime_params or {})
         config = self._load_managed(config_path, require_enabled=True, runtime_params=parameters)
         rendered = render_schedule(config)
@@ -225,7 +232,7 @@ class TimerManager:
         )
         self._validate_change(change, rendered)
         self._apply_sync([change], operation="installation" if install else "update")
-        return rendered
+        return rendered, instance
 
     def _validate_change(self, change: _SyncChange, rendered: RenderedSchedule) -> None:
         """Check the generated calendar and staged units before replacing live files."""
