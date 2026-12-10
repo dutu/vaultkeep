@@ -958,7 +958,7 @@ class TimerManager:
             return {}
         try:
             document = json.loads(self.paths.registry_path.read_text(encoding="utf-8"))
-            if document == {}:  # Empty registry written by a fresh installer.
+            if document == {}:  # Empty registry written by older installers.
                 return {}
             instances = document["instances"]
             if not isinstance(instances, dict) or any(

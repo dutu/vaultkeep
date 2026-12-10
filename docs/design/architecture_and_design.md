@@ -2303,8 +2303,8 @@ fabricating an identity or returning `None`. The returned configuration retains 
 application fields and the existing runtime-parameter expansion conventions.
 
 Normal preparation resolves an application once per operation/context. Backup,
-Trigger, Schedule install/update/bulk preflight, full validation, and installer
-maintenance use the shared contract. Downstream policy, fingerprints, directory
+Trigger, Schedule install/update/bulk preflight, and full validation use the
+shared contract. Downstream policy, fingerprints, directory
 checks, and combined/per-file workflows reuse that value. Disabled jobs and templates
 with deferred parameters still receive independent identity/context checks.
 Preparation validates accounts and context without requiring source or destination
@@ -2626,10 +2626,8 @@ Future schema versions add fields only when their features are implemented. The 
 `scripts/install_support.py` helper validates ownership metadata, installed package
 inventories, live managers, effective units, runtime locks, and recognizable foreground
 processes. The shell owns release staging, activation and rollback. The stdlib-only
-`scripts/install_maintenance.py` orchestrates launcher inventory, pause, job refresh
-and resume with a private transaction journal. Job rendering and file changes run
-as the owning account through `vaultkeep.maintenance`; restoration uses stdlib
-code independently of the candidate interpreter or package.
+`scripts/install_maintenance.py` inventories live managers and pauses and resumes
+active launchers using a private transaction journal.
 
 The tested release platform is Debian 13 `trixie` on amd64/arm64. An existing Python
 below 3.13 fails before apt or deployment mutation. A clean supported host may install
@@ -2650,8 +2648,8 @@ explicit environment overrides take precedence. Root job discovery, timer regist
 state/temp paths, and the deployment lock use that layout. Older releases without
 layout metadata retain the defaults. Shared unit sources are templates rendered
 with the selected binary and configuration paths, with literal systemd escaping.
-Maintenance accepts the configured executable and the legacy default executable
-so updates can refresh units generated before custom layouts were supported.
+Launcher identification accepts the configured executable and the legacy default
+executable for units generated before custom layouts were supported.
 
 Core system templates stay under `/etc/systemd/system`. The shared Trigger worker
 template uses `/etc/systemd/user`; monitor services are generated explicitly per job
@@ -2675,8 +2673,8 @@ After relocation, the root package is reinstalled to repair console scripts.
 Synchronizing source excludes Git/editor metadata, venvs, caches, build output and
 local environment/agent/credential directories. The input checkout is never changed.
 Production dependency resolution is never opportunistic. Packaged examples remain
-inactive. Existing managed jobs are refreshed and validated; adding jobs and
-configuring credentials remain explicit operator actions.
+inactive. Job validation, changes to generated units, and credential setup remain
+explicit operator actions.
 
 ## 25.3 Installer command modes
 
@@ -2693,8 +2691,8 @@ refresh but refuses a different installed version. Downgrades are refused.
 
 Exact version/source matches verify the environment; damage triggers a
 protected complete rebuild. Missing owned links/templates reconcile after ownership
-and activity checks. A healthy match makes no release changes but still refreshes
-existing jobs and resumes previously active launchers. Modified units,
+and activity checks. A healthy match makes no release changes and resumes
+previously active launchers. Modified units,
 unrelated links, masks and conflicting overrides require explicit operator resolution.
 Inventory checks do not establish arbitrary installed-file integrity.
 
@@ -2718,15 +2716,15 @@ not provide schema-1 backup/configuration migration.
 
 Unknown fields/schemas, duplicate or missing artifacts, unsafe paths, inconsistent
 metadata and invalid artifact targets are refused. Hashes and exact link targets
-detect local ownership conflicts. The timer registry remains a separate managed file.
+detect local ownership conflicts. The timer registry belongs to schedule management.
+Schema-3 readers accept older manifests that recorded it as a deployment artifact.
 
 ## 25.5 Update and rollback safety
 
-The installer inventories system and running/lingering user managers, including
-unloaded/disabled launcher files. Accounts without running managers are scanned
-at their standard user unit location without starting sessions. Running managers'
-exported XDG config/state/cache roots are preserved for account-level operations;
-custom offline XDG roots need a running owning manager for discovery.
+The installer inventories system and running or lingering user managers. It
+uses their exported XDG configuration and cache roots to identify active units
+and check job locks. The default cache lock directory is checked for accounts
+without a running manager.
 
 The complete resume list is journaled before the first stop. Only active timers
 and monitors are stopped. After pausing, the installer takes an exclusive lock on
@@ -2739,18 +2737,13 @@ custom launchers and direct API calls may not participate; the first upgrade sti
 requires control of these launchers. Live activity checks repeat before activation.
 Unreachable/inconclusive managers block apply.
 
-All existing jobs are rendered with the candidate package, preserving config paths,
-parameters and unit identities. Local unit overrides, unknown directives,
-missing registries and identity changes cause refusal. Every account's file snapshots
-are journaled before applying any changes. File changes and rollback run with that
-account's privileges, never by writing user paths as root. No refresh action starts,
-enables, or reloads services. All discovered jobs receive semantic validation; jobs
-being resumed also receive runtime validation, including Trigger preflight for active
-monitors. The system and running user managers reload before readiness validation.
+Installer maintenance uses systemd state and activity evidence. Existing job YAML,
+generated units, and management records are outside deployment validation. Systemd
+managers reload before the installer verifies that the recorded launchers are
+still paused.
 
 The transaction snapshots `current`, selected command links, core/Trigger templates,
-the manifest and core registry. Generated job files have separate account-level
-snapshots; runtime evidence is never snapshotted or restored. An active directory
+and the manifest. An active directory
 replaced at the same version is saved until commit. A version/component transition retains the preceding active
 release. Exact-match reconciliation does not rotate retention. There is no release
 garbage collector.
@@ -2759,8 +2752,7 @@ After relocation and command repair, install templates/links, switch `current`, 
 schema-3 metadata, reload the system and applicable running user managers, and
 perform read-only post-activation checks. Commit only after those checks succeed.
 ERR exits and handled INT/TERM/HUP clean staging or restore snapshots and the replaced
-release. Generated units are restored using stdlib code before candidate cleanup,
-independently of candidate package health. Restoration attempts continue after
+release. Restoration attempts continue after
 individual errors; failed recovery snapshots remain with path/account diagnostics.
 After successful commit or completed rollback, release the maintenance lock and start
 only originally active launchers. Incomplete rollback leaves schedules paused. A
@@ -2781,7 +2773,7 @@ operator procedure; installer upgrades neither relabel nor replay uncertain requ
 See [legacy Trigger recovery](../maintenance.md#legacy-trigger-recovery-evidence).
 
 Enablement links, user overrides and persistent timer timestamps remain in place.
-After validation, the installer resumes only previously active schedules; calendar
+After deployment, the installer resumes only previously active schedules; calendar
 timers may legitimately catch up. The installer directly replays no completed backup attempt.
 
 ## 25.7 Uninstallation
@@ -2789,10 +2781,10 @@ timers may legitimately catch up. The installer directly replays no completed ba
 Whole-deployment uninstall validates schema-1/schema-2/schema-3 ownership, requires paused and
 disabled schedules and drained services/workers/jobs, repeats live checks, removes
 selected managed command links/shared templates and reloads managers, then removes
-the managed prefix, core temp and registry. It does not recursively edit user homes,
+the managed prefix and core temp. It does not recursively edit user homes,
 remove per-user units/drop-ins/enablement, or terminate active work.
 
-Normal uninstall preserves core config/secrets/job state. Purge additionally removes
+Normal uninstall preserves core configuration, secrets, job state, and timer registries. Purge additionally removes
 only managed `/etc/vaultkeep` and `/var/lib/vaultkeep`. Both preserve every user's
 Trigger config, state, requests, receipts, launches, blocks and warnings, user-mode
 core data, wallets, hook executables and archives. System dependencies remain installed.

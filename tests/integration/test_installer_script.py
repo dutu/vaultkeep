@@ -95,7 +95,10 @@ if any(arg in args for arg in ('start', 'stop', 'enable', 'disable', 'preset')):
         raise SystemExit('installer attempted unexpected service or enablement change')
     if args[0] == 'start' and control.get('resume_fail') == args[1]:
         raise SystemExit('simulated resume failure')
-    control['launcher_states'][args[1]] = 'active' if args[0] == 'start' else 'inactive'
+    if args[0] == 'start':
+        control['launcher_states'][args[1]] = control.get('state_after_start', 'active')
+    else:
+        control['launcher_states'][args[1]] = 'inactive'
     Path(os.environ['HOST_CONTROL']).write_text(json.dumps(control))
     raise SystemExit(0)
 if args[0] == 'list-units':
@@ -186,14 +189,14 @@ def frozen_source(tmp_path_factory: pytest.TempPathFactory):
             "    uid = os.geteuid()\n", "    uid = os.geteuid() if user_mode else 0\n", 1
         )
     )
-    # Offline account discovery must not inspect or refresh the developer's jobs.
     helper = source / "scripts/install_maintenance.py"
+    anchor = "home = Path(pwd.getpwnam(account).pw_dir)"
+    assert helper.read_text().count(anchor) == 1
     assert helper.read_text().count("for entry in pwd.getpwall():") == 1
-    assert helper.read_text().count("home = Path(entry.pw_dir)") == 1
     helper.write_text(
         helper.read_text()
+        .replace(anchor, 'home = Path(os.environ["HOST_USER_HOME"])')
         .replace("for entry in pwd.getpwall():", "for entry in ():")
-        .replace("home = Path(entry.pw_dir)", 'home = Path(os.environ["HOST_USER_HOME"])')
     )
     return source
 
@@ -464,8 +467,6 @@ def test_fresh_install_packages_and_relocated_scripts(host: dict[str, str], vali
     result = run_installer(host, "install")
     assert result.stdout.startswith("Vaultkeep — Installation\n\n")
     assert "Result: INSTALLED" in result.stdout
-    assert "No existing managed jobs to refresh." in result.stdout
-    assert "Managed jobs refreshed and validated:" not in result.stdout
     assert result.stderr == ""
     assert "INFO:" not in result.stdout and "Looking in links" not in result.stdout
     assert "Successfully installed" not in result.stdout
@@ -643,7 +644,7 @@ def test_missing_cli_module_reports_traceback_and_preserves_existing_install(
     )
 
 
-def test_unidentified_launcher_is_reported_before_configuration_validation(installed, tmp_path):
+def test_unidentified_active_launcher_prevents_maintenance(installed, tmp_path):
     source = candidate_source(tmp_path, "update")
     helper = source / "scripts/install_maintenance.py"
     helper.write_text(
@@ -669,7 +670,7 @@ def test_unidentified_launcher_is_reported_before_configuration_validation(insta
 
     assert result.returncode != 0
     assert snapshot(installed) == before
-    assert "Launcher identification" in result.stdout
+    assert "Runtime safety checks" in result.stdout
     assert "Configuration validation" not in result.stdout
     assert "Pause schedules" not in result.stdout
     assert result.stderr.startswith(
@@ -685,24 +686,25 @@ def test_unidentified_launcher_is_reported_before_configuration_validation(insta
     assert "Traceback" in transcript
 
 
-def test_refresh_with_running_user_manager_and_absent_units(
-    installed: dict[str, str], tmp_path: Path
-) -> None:
-    source = tmp_path / "candidate-source"
-    shutil.copytree(CANDIDATE_SOURCE, source)
+@pytest.mark.parametrize("mode", ["install", "update", "uninstall"])
+@pytest.mark.usefixtures("installer_wheelhouse")
+def test_deployment_ignores_stale_records_and_missing_units(host, tmp_path, mode):
+    if mode != "install":
+        run_installer(host, "install")
+    source = candidate_source(tmp_path, mode)
     runtime = tmp_path / "user-runtime"
     runtime.mkdir(mode=0o700)
     account_home = tmp_path / "user-home"
     account_home.mkdir()
-    installed["HOST_USER_RUNTIME"] = str(runtime)
-    installed["HOST_USER_HOME"] = str(account_home)
+    host["HOST_USER_RUNTIME"] = str(runtime)
+    host["HOST_USER_HOME"] = str(account_home)
     helper = source / "scripts/install_support.py"
     helper.write_text(
         helper.read_text()
         .replace('Path(f"/run/user/{uid}")', 'Path(os.environ["HOST_USER_RUNTIME"])')
         .replace("Path(pwd.getpwuid(uid).pw_dir)", 'Path(os.environ["HOST_USER_HOME"])')
     )
-    fake = Path(installed["PATH"].split(":")[0])
+    fake = Path(host["PATH"].split(":")[0])
     executable(
         fake / "runuser",
         """#!/usr/bin/python3
@@ -719,28 +721,45 @@ if args[0] == 'env':
 os.execvp(args[0], args)
 """,
     )
+    timer = "vaultkeep@stale.timer"
+    monitor = "vaultkeep-trigger@stale.service"
+    user_registry = account_home / ".local/state/vaultkeep/systemd-instances.json"
+    system_registry = Path(host["VAULTKEEP_VAR_ROOT"]) / "systemd-instances.json"
+    config = account_home / ".config/vaultkeep/jobs/stale.yaml"
+    for path in (user_registry, system_registry, config):
+        path.parent.mkdir(parents=True, exist_ok=True)
+    missing_timer = account_home / ".config/systemd/user" / timer
+    user_registry.write_text(json.dumps({"version": 1, "instances": {"stale": str(missing_timer)}}))
+    system_registry.write_text("invalid registry")
+    config.write_text("invalid YAML: [")
+    files = (config, user_registry, system_registry)
+    before = [(path.read_bytes(), path.stat().st_mtime_ns) for path in files]
+    Path(host["HOST_LOG"]).write_text("")
     control(
-        installed,
+        host,
         managers=f"user@{os.getuid()}.service loaded active running user manager\n",
+        user_units=f"{timer} not-found inactive dead\n{monitor} not-found inactive dead\n",
+        user_unit_files=f"{timer} bad\n{monitor} bad\n",
         properties="LoadState=not-found\nActiveState=inactive\nSubState=dead\n"
         "FragmentPath=\nDropInPaths=\nUnitFileState=\n",
     )
-    previous = manifest(installed)
+    run_installer(host, mode, source=source)
 
-    run_installer(installed, "install", source=source)
-
-    assert "components" not in manifest(installed)
-    assert manifest(installed)["retained_release"] == previous["retained_release"]
-    assert (
-        subprocess.check_output([installed["VAULTKEEP_BIN_LINK"], "--version"], text=True).strip()
-        == f"{CANDIDATE_VERSION} (commit unknown)"
-    )
-    calls = [json.loads(line) for line in Path(installed["HOST_LOG"]).read_text().splitlines()]
+    assert [(path.read_bytes(), path.stat().st_mtime_ns) for path in files] == before
+    assert not missing_timer.exists()
+    assert not missing_timer.with_name(monitor).exists()
+    if mode == "uninstall":
+        assert not Path(host["VAULTKEEP_INSTALL_PREFIX"]).exists()
+    else:
+        expected = NEWER_VERSION if mode == "update" else CANDIDATE_VERSION
+        assert manifest(host)["version"] == expected
+    calls = [json.loads(line) for line in Path(host["HOST_LOG"]).read_text().splitlines()]
     assert any(
         "--user" in call and "vaultkeep-trigger-exec@installer-check.service" in call
         for call in calls
     )
     assert ["--user", "daemon-reload"] in calls
+    assert not any(set(call) & {"stop", "start", "enable", "disable"} for call in calls)
 
 
 @pytest.mark.usefixtures("installer_wheelhouse")
@@ -872,7 +891,7 @@ def test_reload_failure_rolls_back_refresh_or_fresh_install(
     assert result.returncode != 0
     assert "Installation failed. Rollback succeeded." in result.stderr
     assert ("Previous installation preserved." in result.stderr) == (not fresh)
-    assert "restoring deployment and job units" in diagnostic_log(result).read_text()
+    assert "restoring deployment" in diagnostic_log(result).read_text()
     after = snapshot(host)
     # Inactive examples and stable deployment/installer locks may remain on first failure.
     ignored = ("install.lock", "maintenance.lock", ".example")
@@ -1123,260 +1142,30 @@ def candidate_source(tmp_path: Path, mode: str) -> Path:
         )
     # Same-version install must also prepare a candidate rather than reuse current.
     readme = source / "README.md"
-    readme.write_text(readme.read_text() + "\nCandidate configuration validation test.\n")
+    readme.write_text(readme.read_text() + "\nCandidate deployment test.\n")
     return source
-
-
-def assert_configuration_refusal(host, result, before):
-    assert result.returncode != 0
-    assert "Configuration validation" in result.stdout and "FAILED" in result.stdout
-    assert "Pause schedules" not in result.stdout
-    assert "Release activation" not in result.stdout
-    assert "Refresh managed jobs" not in result.stdout
-    assert "Installation aborted." in result.stderr
-    assert "Previous installation preserved." in result.stderr
-    assert snapshot(host) == before
-    calls = [json.loads(line) for line in Path(host["HOST_LOG"]).read_text().splitlines()]
-    assert all(
-        not set(call) & {"stop", "start", "enable", "disable", "daemon-reload"} for call in calls
-    )
-    prefix = Path(host["VAULTKEEP_INSTALL_PREFIX"])
-    assert not list(prefix.glob(".maintenance.*"))
-    assert not list(prefix.glob(".transaction.*"))
-    assert not list((prefix / ".staging").iterdir())
-
-
-@pytest.mark.usefixtures("installer_wheelhouse")
-def test_first_install_validates_existing_yaml_without_creating_deployment(host):
-    jobs = Path(host["VAULTKEEP_CONFIG_ROOT"]) / "jobs"
-    jobs.mkdir(parents=True)
-    config = jobs / "existing.yaml"
-    config.write_text("job: [\n")
-    before = config.read_bytes(), config.stat().st_mode, config.stat().st_mtime_ns
-
-    result = run_installer(host, "install", check=False)
-
-    assert result.returncode != 0
-    assert "Configuration validation" in result.stdout
-    assert "Pause schedules" not in result.stdout
-    assert "Release activation" not in result.stdout
-    assert f"Issue: {config}" in result.stderr
-    assert "Invalid YAML syntax" in result.stderr
-    assert (config.read_bytes(), config.stat().st_mode, config.stat().st_mtime_ns) == before
-    prefix = Path(host["VAULTKEEP_INSTALL_PREFIX"])
-    assert not (prefix / "current").exists()
-    assert not (prefix / "install-manifest.json").exists()
-    assert not (prefix / "maintenance.lock").exists()
-    assert not Path(host["VAULTKEEP_BIN_LINK"]).exists()
-    assert not Path(host["VAULTKEEP_SYSTEMD_ROOT"]).exists()
-    assert not Path(host["VAULTKEEP_VAR_ROOT"]).exists()
-    assert not list((prefix / ".staging").iterdir())
-
-
-@pytest.mark.parametrize("mode", ["install", "update"])
-def test_candidate_schema_refuses_obsolete_system_job_before_any_schedule_changes(
-    installed, tmp_path, valid_config, monkeypatch, mode
-):
-    config, _ = managed_timer(installed, valid_config, monkeypatch)
-    valid_config["trigger"] = {"notifications": {}}
-    del valid_config["destination"]["root"]
-    config.write_text(json.dumps(valid_config))
-    # Reproduce a previous release that accepts fields removed by the candidate.
-    release = Path(manifest(installed)["active_release"])
-    loader = release / "venv/lib/python3.13/site-packages/vaultkeep/config/loader.py"
-    loader.write_text(
-        loader.read_text().replace(
-            "document = _parse_yaml(path)",
-            "document = _parse_yaml(path)\n"
-            '    document.get("trigger", {}).pop("notifications", None)\n'
-            '    document["destination"].setdefault("root", "/mnt/backups")',
-        )
-    )
-    subprocess.run(
-        [installed["VAULTKEEP_BIN_LINK"], "--config", str(config), "validate", "--schema-only"],
-        env=installed,
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-    source = candidate_source(tmp_path, mode)
-    before = snapshot(installed)
-    metadata = {
-        path: (path.stat().st_mode, path.stat().st_mtime_ns)
-        for base in ("VAULTKEEP_CONFIG_ROOT", "VAULTKEEP_SYSTEMD_ROOT")
-        for path in Path(installed[base]).rglob("*")
-    }
-    Path(installed["HOST_LOG"]).write_text("")
-
-    result = run_installer(installed, mode, check=False, source=source)
-
-    assert_configuration_refusal(installed, result, before)
-    assert all(
-        (path.stat().st_mode, path.stat().st_mtime_ns) == value for path, value in metadata.items()
-    )
-    for output in (result.stderr, diagnostic_log(result).read_text()):
-        assert f"Issue: {config}" in output
-        assert "trigger.notifications" in output and "Unknown property" in output
-        assert "destination.root" in output and "Field required" in output
-    # Correcting the same file lets the same candidate complete successfully.
-    valid_config["trigger"] = {}
-    valid_config["destination"]["root"] = str(config.parent.parent / "destination")
-    config.write_text(json.dumps(valid_config))
-    success = run_installer(installed, mode, source=source)
-    assert success.stdout.index("Configuration validation") < success.stdout.index(
-        "Pause schedules"
-    )
-    expected_version = NEWER_VERSION if mode == "update" else CANDIDATE_VERSION
-    assert manifest(installed)["version"] == expected_version
-
-
-@pytest.mark.parametrize("mode", ["install", "update"])
-@pytest.mark.parametrize("user_count", [1, 2])
-def test_configuration_refusal_collects_user_jobs_without_pausing(
-    installed, tmp_path, valid_config, mode, user_count
-):
-    source = candidate_source(tmp_path, mode)
-    accounts = []
-    configs = []
-    for index in range(user_count):
-        name = f"user{index}"
-        home = tmp_path / name
-        jobs = home / ".config/vaultkeep/jobs"
-        jobs.mkdir(parents=True)
-        config = jobs / f"job{index}.yaml"
-        valid_config["job"]["id"] = config.stem
-        if user_count == 2 and index == 0:
-            valid_config["application"] = {
-                "name": "bisq",
-                "user": "vaultkeep-test-missing-user",
-                "data_dir": "/data/bisq/instance",
-                "matcher": {"entrypoints": [{"kind": "script", "value": "/opt/bisq/bin/Bisq"}]},
-            }
-            valid_config["consistency"] = {"mode": "application_offline"}
-            valid_config["trigger"] = {"enabled": False}
-        else:
-            valid_config.pop("application", None)
-            valid_config.pop("consistency", None)
-            valid_config["trigger"] = {"notifications": {}}
-        config.write_text(json.dumps(valid_config))
-        configs.append(config)
-        accounts.append((name, "x", 1000 + index, 1000 + index, "", str(home), "/bin/sh"))
-    if user_count == 2:
-        system_config = Path(installed["VAULTKEEP_CONFIG_ROOT"]) / "jobs/System-backups.yaml"
-        system_config.write_text("{}")
-    # Discover offline accounts through the real inventory without touching host users.
-    helper = source / "scripts/install_maintenance.py"
-    helper.write_text(
-        helper.read_text()
-        .replace(
-            "PATTERNS =",
-            f"TEST_ACCOUNTS = list(map(pwd.struct_passwd, {accounts!r}))\n\nPATTERNS =",
-        )
-        .replace("for entry in ():", "for entry in TEST_ACCOUNTS:")
-        .replace(
-            "entry = pwd.getpwnam(account)",
-            "entry = next(e for e in TEST_ACCOUNTS if e.pw_name == account)",
-        )
-        .replace('home = Path(os.environ["HOST_USER_HOME"])', "home = Path(entry.pw_dir)")
-    )
-    fake = Path(installed["PATH"].split(":")[0])
-    executable(
-        fake / "runuser",
-        """#!/usr/bin/python3
-import os, sys
-args = sys.argv[sys.argv.index('--') + 1:]
-assert args[:2] == ['env', '-i']
-args = args[2:]
-while args and '=' in args[0]:
-    key, value = args.pop(0).split('=', 1)
-    if key != 'PATH':
-        os.environ[key] = value
-os.execvp(args[0], args)
-""",
-    )
-    before = snapshot(installed)
-    originals = {config: (config.read_bytes(), config.stat().st_mtime_ns) for config in configs}
-    Path(installed["HOST_LOG"]).write_text("")
-
-    result = run_installer(installed, mode, check=False, source=source)
-
-    assert_configuration_refusal(installed, result, before)
-    expected_count = user_count + (user_count == 2)
-    assert result.stderr.count("Issue: ") == expected_count
-    if user_count == 2:
-        assert f"Issue: {system_config}" in result.stderr
-    for config, original in originals.items():
-        for output in (result.stderr, diagnostic_log(result).read_text()):
-            assert f"Issue: {config}" in output
-            if user_count == 2 and config.stem == "job0":
-                assert "application.user" in output and "Unsupported property" in output
-                assert "does not exist" not in output
-            else:
-                assert "trigger.notifications" in output
-        assert (config.read_bytes(), config.stat().st_mtime_ns) == original
-
-
-@pytest.mark.parametrize("mode", ["install", "update"])
-def test_schema_change_after_preflight_is_still_rejected_by_refresh(
-    installed, tmp_path, valid_config, monkeypatch, mode
-):
-    config, _ = managed_timer(installed, valid_config, monkeypatch)
-    source = candidate_source(tmp_path, mode)
-    installer = source / "install.sh"
-    installer.write_text(
-        installer.read_text().replace(
-            '    stage_start "Pause schedules"\n',
-            "    python3 -c 'import json, sys; from pathlib import Path; "
-            'p = Path(sys.argv[1]); d = json.loads(p.read_text()); d["obsolete"] = True; '
-            'p.write_text(json.dumps(d))\' "$VK_JOBS/app.yaml"\n'
-            '    stage_start "Pause schedules"\n',
-        )
-    )
-    before = snapshot(installed)
-
-    result = run_installer(installed, mode, check=False, source=source)
-
-    assert result.returncode != 0
-    assert "Release activation" in result.stdout and "Refresh managed jobs" in result.stdout
-    assert f"Issue: {config}" in result.stderr
-    assert "obsolete" in result.stderr and "Unknown property" in result.stderr
-    assert result.stderr.count("Issue:") == 1
-    assert "ERROR:" not in result.stderr and "Traceback" not in result.stderr
-    assert "Rollback succeeded." in result.stderr
-    # YAML belongs to the administrator: rollback leaves even concurrent edits intact.
-    after = snapshot(installed)
-    updated = json.loads(before.pop(str(config))[1])
-    updated["obsolete"] = True
-    assert json.loads(after.pop(str(config))[1]) == updated
-    assert after == before
-    assert json.loads(Path(installed["HOST_CONTROL"]).read_text())["launcher_states"] == {
-        "vaultkeep@app.timer": "active"
-    }
 
 
 @pytest.mark.parametrize("mode", ["install", "update"])
 @pytest.mark.parametrize("active", [True, False])
-def test_installer_pauses_refreshes_validates_and_resumes_existing_jobs(
-    installed, valid_config, monkeypatch, mode, active
+def test_installer_preserves_existing_jobs_and_resumes_active_timers(
+    installed, valid_config, monkeypatch, tmp_path, mode, active
 ):
     config, timer = managed_timer(installed, valid_config, monkeypatch, active=active)
     valid_config["schedule"]["window"] = "02:00-04:00"
+    valid_config["sources"][0]["path"] += "/missing"
+    valid_config["destination"]["root"] += "/missing"
     config.write_text(json.dumps(valid_config))
-    before = manifest(installed)
+    registry = Path(installed["VAULTKEEP_VAR_ROOT"]) / "systemd-instances.json"
+    files = (config, timer, registry)
+    before = [(path.read_bytes(), path.stat().st_mtime_ns) for path in files]
     Path(installed["HOST_LOG"]).write_text("")
-    result = run_installer(installed, mode)
-    assert "Managed jobs refreshed and validated: 1" in result.stdout
-    row = next(line for line in result.stdout.splitlines() if line.startswith("root "))
-    assert row.split() == [
-        "root",
-        "app",
-        "Schedule",
-        *(["Resumed"] if active else ["Left", "inactive"]),
-    ]
-    assert result.stdout.index("Result: INSTALLED") < result.stdout.index(row)
-    assert "02:00:00" in timer.read_text()
-    assert manifest(installed) == before
+
+    run_installer(installed, mode, source=candidate_source(tmp_path, mode))
+
+    assert [(path.read_bytes(), path.stat().st_mtime_ns) for path in files] == before
+    expected_version = NEWER_VERSION if mode == "update" else CANDIDATE_VERSION
+    assert manifest(installed)["version"] == expected_version
     calls = [json.loads(line) for line in Path(installed["HOST_LOG"]).read_text().splitlines()]
     if active:
         assert (
@@ -1410,69 +1199,6 @@ def test_activity_refusal_resumes_launchers_without_stopping_workers(
     assert "Runtime safety checks" in result.stdout and "Pause schedules" not in result.stdout
 
 
-def test_job_runtime_validation_failure_restores_units_then_resumes_original_schedule(
-    installed, valid_config, monkeypatch
-):
-    config, timer = managed_timer(installed, valid_config, monkeypatch)
-    valid_config["schedule"]["window"] = "02:00-04:00"
-    valid_config["sources"][0]["path"] += "/missing"
-    config.write_text(json.dumps(valid_config))
-    before = snapshot(installed)
-    result = run_installer(installed, "install", check=False)
-    assert result.returncode != 0
-    # Runtime validation leaves its reusable history lock in place on failure.
-    lock = Path(valid_config["destination"]["root"]) / ".vaultkeep.lock"
-    before[str(lock)] = ("file", b"")
-    assert snapshot(installed) == before
-    assert "01:00:00" in timer.read_text()
-    settings = json.loads(Path(installed["HOST_CONTROL"]).read_text())
-    assert settings["launcher_states"]["vaultkeep@app.timer"] == "active"
-
-
-def test_disabled_monitor_failure_reports_only_relevant_errors_and_restores_schedule(
-    installed, tmp_path, valid_config, monkeypatch
-):
-    managed_timer(installed, valid_config, monkeypatch)
-    source = candidate_source(tmp_path, "install")
-    helper = source / "scripts/install_maintenance.py"
-    detail = (
-        "ERROR: installer jobs: active monitor configuration is disabled: "
-        "vaultkeep-trigger@Bisq_sd0-srv_backups-633490673caaf382.service"
-    )
-    # Reproduce the account subprocess failure without accessing real user managers.
-    child = f"print('validation stdout detail'); print({detail!r}, file=sys.stderr); sys.exit(1)"
-    operation = "    result = capture_command("
-    assert helper.read_text().count(operation) == 1
-    helper.write_text(
-        helper.read_text().replace(
-            operation,
-            "    if action == 'validate':\n"
-            "        spec = {**spec, 'account': 'bisquser'}\n"
-            f"        argv = [sys.executable, '-c', 'import sys; ' + {child!r}]\n" + operation,
-        )
-    )
-    before = snapshot(installed)
-
-    result = run_installer(installed, "install", check=False, source=source)
-
-    assert result.returncode == 1
-    assert "Issue: User 'bisquser', managed jobs" in result.stderr
-    assert result.stderr.count("active monitor configuration is disabled") == 1
-    assert "failed (exit" not in result.stderr and "ERROR:" not in result.stderr
-    assert detail not in result.stderr
-    assert "Rollback succeeded." in result.stderr
-    transcript = diagnostic_log(result).read_text()
-    for raw in ("Looking in links", "Successfully installed", "validation stdout detail"):
-        assert raw in transcript
-        assert raw not in result.stdout + result.stderr
-    assert detail in transcript and "Exit code: 1" in transcript
-    assert "Stage: Python environment OK" in transcript
-    assert "Stage: Refresh managed jobs FAILED" in transcript
-    assert snapshot(installed) == before
-    settings = json.loads(Path(installed["HOST_CONTROL"]).read_text())
-    assert settings["launcher_states"]["vaultkeep@app.timer"] == "active"
-
-
 def test_failed_pip_install_keeps_complete_diagnostics_and_exit_code(host, tmp_path):
     source = candidate_source(tmp_path, "install")
     # Force a real, offline pip failure after virtual-environment creation.
@@ -1503,8 +1229,8 @@ def test_failed_pip_install_keeps_complete_diagnostics_and_exit_code(host, tmp_p
     assert not (prefix / "install-manifest.json").exists()
 
 
-def test_resume_failure_keeps_committed_job_updates_and_resume_journal(
-    installed, valid_config, monkeypatch
+def test_resume_failure_keeps_committed_deployment_and_resume_journal(
+    installed, valid_config, monkeypatch, tmp_path
 ):
     config, timer = managed_timer(installed, valid_config, monkeypatch)
     valid_config["schedule"]["window"] = "02:00-04:00"
@@ -1512,15 +1238,16 @@ def test_resume_failure_keeps_committed_job_updates_and_resume_journal(
     settings = json.loads(Path(installed["HOST_CONTROL"]).read_text())
     settings["resume_fail"] = "vaultkeep@app.timer"
     control(installed, **settings)
-    result = run_installer(installed, "install", check=False)
+    source = candidate_source(tmp_path, "update")
+    result = run_installer(installed, "update", check=False, source=source)
     assert result.returncode != 0
-    assert "02:00:00" in timer.read_text()
+    assert "01:00:00" in timer.read_text()
+    assert manifest(installed)["version"] == NEWER_VERSION
     assert "deployment is retained; resume list:" in result.stderr
-    assert "Managed jobs refreshed and validated:" not in result.stdout
     assert "Result: INSTALLED" not in result.stdout
     prefix = Path(installed["VAULTKEEP_INSTALL_PREFIX"])
     assert list(prefix.glob(".maintenance.*/journal.json"))
-    retry = run_installer(installed, "install", check=False)
+    retry = run_installer(installed, "update", check=False, source=source)
     assert retry.returncode != 0
     assert "incomplete transaction requires inspection" in retry.stderr
 
@@ -1960,87 +1687,14 @@ stage_finish
     )
 
 
-@pytest.mark.parametrize("problem", ["user", "group", "type", "yaml_secret"])
-def test_configuration_errors_are_compact_and_leave_previous_installation_operational(
-    installed, tmp_path, valid_config, monkeypatch, problem
-):
-    config, _ = managed_timer(installed, valid_config, monkeypatch)
-    source = candidate_source(tmp_path, "update")
-    if problem == "user":
-        valid_config["application"] = {
-            "name": "bisq",
-            "user": "vaultkeep-test-missing-user",
-            "data_dir": "/data/bisq/instance",
-            "matcher": {"entrypoints": [{"kind": "script", "value": "/opt/bisq/bin/Bisq"}]},
-        }
-        valid_config["consistency"] = {"mode": "application_offline"}
-        valid_config["trigger"] = {"enabled": False}
-        explanation = "User 'vaultkeep-test-missing-user' does not exist (field: application.user)."
-        diagnostic = "getpwnam"
-    elif problem == "group":
-        module = source / "src/vaultkeep/maintenance.py"
-        module.write_text(
-            module.read_text().replace(
-                '            grp.getgrnam("root")',
-                '            raise KeyError("getgrnam(): root does not exist")',
-            )
-        )
-        explanation = "Group 'root' does not exist (required by the backup service)."
-        diagnostic = "getgrnam"
-    elif problem == "type":
-        valid_config.setdefault("trigger", {})["poll_seconds"] = "private-token-never-print"
-        explanation = "Input should be a valid number (field: trigger.poll_seconds)."
-        diagnostic = "ValidationError"
-    else:
-        explanation = (
-            "Invalid YAML syntax at line 1, column 60; correct the file and retry "
-            "(field: encryption)."
-        )
-        diagnostic = "ParserError"
-    config.write_text(json.dumps(valid_config))
-    if problem == "yaml_secret":
-        config.write_text("encryption: {password: private-token-never-print, broken: [}\n")
-    before = snapshot(installed)
-    Path(installed["HOST_LOG"]).write_text("")
-
-    result = run_installer(installed, "update", check=False, source=source)
-
-    assert_configuration_refusal(installed, result, before)
-    assert result.stderr.startswith(f"Issue: {config}\n       {explanation}\n")
-    assert result.stderr.count("Issue:") == 1
-    for hidden in ("ERROR:", "getpwnam", "getgrnam", "Traceback", "exit 1", "private-token"):
-        assert hidden not in result.stdout + result.stderr
-    transcript = diagnostic_log(result).read_text()
-    assert "Traceback" in transcript and diagnostic in transcript
-    assert (
-        subprocess.check_output([installed["VAULTKEEP_BIN_LINK"], "--version"], text=True).strip()
-        == f"{CANDIDATE_VERSION} (commit unknown)"
-    )
-    settings = json.loads(Path(installed["HOST_CONTROL"]).read_text())
-    assert settings["launcher_states"]["vaultkeep@app.timer"] == "active"
-
-
-@pytest.mark.parametrize("failure", ["restore", "resume"])
 def test_incomplete_rollback_is_reported_without_claiming_preservation(
-    installed, tmp_path, valid_config, monkeypatch, failure
+    installed, tmp_path, valid_config, monkeypatch
 ):
-    config, _ = managed_timer(installed, valid_config, monkeypatch)
-    # A missing source is runtime readiness, so it still fails after refresh.
-    valid_config["sources"][0]["path"] += "/missing"
-    config.write_text(json.dumps(valid_config))
+    managed_timer(installed, valid_config, monkeypatch)
     source = candidate_source(tmp_path, "update")
-    if failure == "restore":
-        helper = source / "scripts/install_maintenance.py"
-        helper.write_text(
-            helper.read_text().replace(
-                '    elif action == "restore":\n        restore(path)',
-                '    elif action == "restore":\n        fail("simulated unit restoration failure")',
-            )
-        )
-    else:
-        settings = json.loads(Path(installed["HOST_CONTROL"]).read_text())
-        settings["resume_fail"] = "vaultkeep@app.timer"
-        control(installed, **settings)
+    settings = json.loads(Path(installed["HOST_CONTROL"]).read_text())
+    settings.update(reload_fail_once=True, resume_fail="vaultkeep@app.timer")
+    control(installed, **settings)
 
     result = run_installer(installed, "update", check=False, source=source)
 
@@ -2096,27 +1750,12 @@ def restarting_user_monitor(host, source, tmp_path, valid_config, monkeypatch, *
     fragment.chmod(0o600)
     command = next(line[10:] for line in old.splitlines() if line.startswith("ExecStart="))
     host.update(HOST_USER_HOME=str(home), HOST_USER_RUNTIME=str(runtime))
-    helper = source / "scripts/install_maintenance.py"
-    helper.write_text(
-        helper.read_text()
-        .replace("managers = user_managers()", f"managers = [('bisquser', {os.getuid()})]")
-        .replace(
-            "entry = pwd.getpwnam(account)",
-            f"entry = pwd.struct_passwd(('bisquser', 'x', {os.getuid()}, {os.getgid()}, '', "
-            f"{str(home)!r}, '/bin/sh'))",
-        )
-        .replace('f"/run/user/{uid}"', 'os.environ["HOST_USER_RUNTIME"]')
-    )
     support = source / "scripts/install_support.py"
     support.write_text(
         support.read_text()
         .replace('Path(f"/run/user/{uid}")', 'Path(os.environ["HOST_USER_RUNTIME"])')
         .replace("Path(f\"/run/user/{spec['uid']}\")", 'Path(os.environ["HOST_USER_RUNTIME"])')
         .replace("Path(pwd.getpwuid(uid).pw_dir)", 'Path(os.environ["HOST_USER_HOME"])')
-    )
-    paths = source / "src/vaultkeep/trigger/paths.py"
-    paths.write_text(
-        paths.read_text().replace("return Path(home)", 'return Path(os.environ["HOME"])')
     )
     fake = Path(host["PATH"].split(":")[0])
     executable(
@@ -2140,6 +1779,7 @@ os.execvp(args[0], args)
         user_units=f"{unit} loaded activating auto-restart monitor\n",
         user_unit_files=f"{unit} {enabled}\n",
         launcher_states={unit: "activating"},
+        state_after_start="activating",
         template_available=True,
         properties="LoadState=not-found\nActiveState=inactive\nSubState=dead\n"
         "FragmentPath=\nDropInPaths=\nUnitFileState=\nExecStart=\n",
@@ -2151,55 +1791,29 @@ os.execvp(args[0], args)
             "Type=simple\nRestart=on-failure\nUMask=0077\nMainPID=0\nControlPID=0\n"
         },
     )
-    return config, fragment, content, unit
+    return config, fragment, unit
 
 
 @pytest.mark.parametrize("enabled", ["enabled", "disabled"])
-def test_restarting_monitor_reaches_yaml_validation_then_updates_after_correction(
+def test_restarting_monitor_with_invalid_yaml_is_paused_and_resumed(
     installed, tmp_path, valid_config, monkeypatch, enabled
 ):
     source = candidate_source(tmp_path, "update")
-    config, fragment, rendered, unit = restarting_user_monitor(
+    config, fragment, unit = restarting_user_monitor(
         installed, source, tmp_path, valid_config, monkeypatch, enabled=enabled
     )
-    valid_config["application"]["user"] = "vaultkeep-test-nonexistent-dutu"
-    config.write_text(json.dumps(valid_config))
-    before = snapshot(installed)
-    original = fragment.read_bytes(), fragment.stat().st_mtime_ns
+    config.write_text("invalid YAML: [")
+    files = (config, fragment)
+    before = [(path.read_bytes(), path.stat().st_mtime_ns, path.stat().st_mode) for path in files]
     Path(installed["HOST_LOG"]).write_text("")
 
-    result = run_installer(installed, "update", check=False, source=source)
+    run_installer(installed, "update", source=source)
 
-    assert_configuration_refusal(installed, result, before)
-    assert result.stderr.startswith(
-        f"Issue: {config}\n"
-        "       Unsupported property for user execution; remove application.user. "
-        "The application owner is the job's execution account (field: application.user).\n"
-    )
-    assert (fragment.read_bytes(), fragment.stat().st_mtime_ns) == original
-    assert (
-        json.loads(Path(installed["HOST_CONTROL"]).read_text())["launcher_states"][unit]
-        == "activating"
-    )
-    # Correcting the owner reaches the real refresh/runtime checks and activation.
-    valid_config["application"].pop("user")
-    config.write_text(json.dumps(valid_config))
-    config_before = config.read_bytes(), config.stat().st_mtime_ns
-    success = run_installer(installed, "update", source=source)
-    assert "Runtime safety checks" in success.stdout and "Result: INSTALLED" in success.stdout
-    row = next(line for line in success.stdout.splitlines() if line.startswith("bisquser "))
-    assert row.split() == [
-        "bisquser",
-        unit.removeprefix("vaultkeep-trigger@").removesuffix(".service"),
-        "Trigger",
-        "Resumed",
-    ]
     assert manifest(installed)["version"] == NEWER_VERSION
-    assert fragment.read_text() == rendered
-    assert fragment.stat().st_mode & 0o777 == 0o600
-    assert (config.read_bytes(), config.stat().st_mtime_ns) == config_before
+    after = [(path.read_bytes(), path.stat().st_mtime_ns, path.stat().st_mode) for path in files]
+    assert before == after
     settings = json.loads(Path(installed["HOST_CONTROL"]).read_text())
-    assert settings["launcher_states"][unit] == "active"
+    assert settings["launcher_states"][unit] == "activating"
     assert f"UnitFileState={enabled}" in settings["properties_by_unit"][unit]
     calls = [json.loads(line) for line in Path(installed["HOST_LOG"]).read_text().splitlines()]
     assert ["--user", "stop", unit] in calls and ["--user", "start", unit] in calls
@@ -2211,7 +1825,7 @@ def test_restarting_monitor_safety_failure_leaves_launchers_and_release_untouche
     installed, tmp_path, valid_config, monkeypatch, problem
 ):
     source = candidate_source(tmp_path, "update")
-    config, fragment, _, unit = restarting_user_monitor(
+    config, fragment, unit = restarting_user_monitor(
         installed, source, tmp_path, valid_config, monkeypatch, enabled="enabled"
     )
     settings = json.loads(Path(installed["HOST_CONTROL"]).read_text())

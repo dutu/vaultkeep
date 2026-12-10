@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import io
 import json
 import os
 import pwd
@@ -18,7 +17,7 @@ from pydantic import ValidationError
 from tests.helpers import backup as safety
 from tests.helpers.backup import job as job
 from vaultkeep import application as identities
-from vaultkeep import maintenance, validation
+from vaultkeep import validation
 from vaultkeep.application import (
     DetectionResult,
     Observation,
@@ -355,121 +354,6 @@ def test_identity_and_preparation_imports_do_not_load_trigger():
             "assert not any(name.startswith('vaultkeep.trigger') for name in sys.modules)"
         )
         subprocess.run([sys.executable, "-c", script], check=True, capture_output=True, timeout=10)
-
-
-@pytest.fixture
-def maintenance_document(tmp_path):
-    return {
-        "user": False,
-        "jobs": [],
-        "active": [],
-        "unit_roots": [str(tmp_path / "units")],
-        "paths": {
-            "jobs_root": str(tmp_path / "jobs"),
-            "units_root": str(tmp_path / "units"),
-            "registry_path": str(tmp_path / "registry.json"),
-        },
-    }
-
-
-@pytest.mark.parametrize("populated", [False, True])
-@pytest.mark.parametrize(
-    "entry,action",
-    [
-        ("function", "check_configurations"),
-        ("function", "plan"),
-        ("function", "validate"),
-        ("main", "check-configurations"),
-        ("main", "plan"),
-        ("main", "validate"),
-        ("main", "check-launchers"),
-    ],
-)
-def test_maintenance_system_scope_precedes_inventory_and_account_checks(
-    maintenance_document, tmp_path, monkeypatch, capsys, populated, entry, action
-):
-    if populated:
-        units = tmp_path / "units" / "vaultkeep@broken.timer.d"
-        units.mkdir(parents=True)
-        (units / "schedule.conf").write_text("invalid launcher\n")
-        (tmp_path / "registry.json").write_text("{invalid registry")
-    before = {
-        path: (path.read_bytes(), path.stat().st_mtime_ns)
-        for path in tmp_path.rglob("*")
-        if path.is_file()
-    }
-
-    def unexpected(*_args, **_kwargs):
-        pytest.fail("invalid execution scope reached inventory or account lookup")
-
-    monkeypatch.setattr(identities.os, "geteuid", lambda: 1001)
-    monkeypatch.setattr(identities.pwd, "getpwnam", unexpected)
-    monkeypatch.setattr(identities.pwd, "getpwuid", unexpected)
-    monkeypatch.setattr(maintenance, "managed_units", unexpected)
-    if entry == "function":
-        with pytest.raises(ApplicationIdentityError) as caught:
-            getattr(maintenance, action)(maintenance_document)
-        assert caught.value.issue.code == "execution_scope"
-    else:
-        monkeypatch.setattr(sys, "argv", ["vaultkeep.maintenance", action])
-        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(maintenance_document)))
-        with pytest.raises(SystemExit) as caught:
-            maintenance.main()
-        assert caught.value.code == 1
-        assert json.loads(capsys.readouterr().out) == {
-            "failure": "System execution requires root; use sudo or select --user."
-        }
-    after = {
-        path: (path.read_bytes(), path.stat().st_mtime_ns)
-        for path in tmp_path.rglob("*")
-        if path.is_file()
-    }
-    assert after == before
-    assert not (tmp_path / "jobs").exists()
-
-
-@pytest.mark.parametrize("user,uid", [(False, 0), (True, 1001)])
-@pytest.mark.parametrize("action", ["check_configurations", "plan", "validate"])
-def test_empty_maintenance_accepts_valid_execution_scope_without_account_lookup(
-    maintenance_document, monkeypatch, user, uid, action
-):
-    maintenance_document["user"] = user
-    monkeypatch.setattr(identities.os, "geteuid", lambda: uid)
-
-    def unexpected(*_args):
-        pytest.fail("empty maintenance request looked up an application account")
-
-    monkeypatch.setattr(identities.pwd, "getpwnam", unexpected)
-    monkeypatch.setattr(identities.pwd, "getpwuid", unexpected)
-    result = getattr(maintenance, action)(maintenance_document)
-    assert (
-        result
-        == {
-            "check_configurations": {"errors": []},
-            "plan": {"changes": [], "jobs": []},
-            "validate": None,
-        }[action]
-    )
-
-
-def test_maintenance_cli_rejects_system_scope_with_actionable_json(tmp_path):
-    script = (
-        "import os, runpy, sys; os.geteuid = lambda: 1001; "
-        "sys.argv = ['vaultkeep.maintenance', 'check-launchers']; "
-        "runpy.run_module('vaultkeep.maintenance', run_name='__main__')"
-    )
-    result = subprocess.run(
-        [sys.executable, "-I", "-c", script],
-        input=json.dumps({"user": False}),
-        text=True,
-        capture_output=True,
-        check=False,
-        timeout=10,
-    )
-    assert result.returncode == 1
-    assert json.loads(result.stdout) == {
-        "failure": "System execution requires root; use sudo or select --user."
-    }
 
 
 @pytest.mark.parametrize("operation", ["update", "sync"])

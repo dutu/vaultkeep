@@ -354,7 +354,11 @@ def read_manifest(layout: Layout) -> dict:
                 or (record["type"] == "directory" and checksum != "")
             ):
                 fail(f"invalid artifact digest: {path}")
-    if found != set(allowed):
+    required_artifacts = set(allowed)
+    if schema == 3:
+        # Older manifests included the timer registry as a deployment artifact.
+        required_artifacts.remove(layout.registry)
+    if not required_artifacts <= found:
         fail("manifest is missing owned artifacts")
     data["components"] = components
     return data
@@ -475,7 +479,6 @@ def write_manifest(
                 layout.current,
                 *layout.links(components),
                 *layout.units(components),
-                layout.registry,
             ]
         ],
     }
@@ -595,6 +598,14 @@ def manager_command(account: str, uid: int) -> list[str]:
     ]
 
 
+def absent_unit(state: dict[str, str]) -> bool:
+    return (
+        state.get("LoadState") == "not-found"
+        and state.get("ActiveState") == "inactive"
+        and state.get("SubState") == "dead"
+    )
+
+
 def properties(command: list[str], unit: str) -> dict[str, str]:
     result = capture_command(
         [
@@ -609,11 +620,7 @@ def properties(command: list[str], unit: str) -> dict[str, str]:
     )
     data = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
     required = {"LoadState", "ActiveState", "SubState"}
-    absent = (
-        data.get("LoadState") == "not-found"
-        and data.get("ActiveState") == "inactive"
-        and data.get("SubState") == "dead"
-    )
+    absent = absent_unit(data)
     if absent:
         # Absent units may not expose the service interface at all. Normalize
         # optional empty fields only after the manager has confirmed absence.
@@ -723,7 +730,6 @@ def check_manager(
         if len(fields) < 4 or not relevant_unit(fields[0]):
             fail(issue(label, f"Cannot identify unit and state in systemd response: {line}"))
         units.add(fields[0])
-    # Disabled/unloaded monitors still need override and uninstall enablement checks.
     if "--user" in command:
         # systemctl show rejects a bare template name. A read-only property query
         # for a named instance resolves the effective template without starting it.
@@ -733,7 +739,10 @@ def check_manager(
     monitor_pids: set[int] = set()
     for unit in sorted(units):
         state = properties(command, unit)
+        if absent_unit(state):
+            continue
         launcher = launchers is not None and unit in launchers
+        per_job_unit = unit.startswith(("vaultkeep@", "vaultkeep-trigger@"))
         if not launcher and state["ActiveState"] not in ("inactive", "failed"):
             fail(
                 issue(
@@ -743,7 +752,7 @@ def check_manager(
                     "wait for work to finish.",
                 )
             )
-        if state["LoadState"] not in ("loaded", "not-found"):
+        if (launcher or not per_job_unit) and state["LoadState"] not in ("loaded", "not-found"):
             fail(
                 issue(
                     unit_resource(command, unit),
@@ -757,36 +766,20 @@ def check_manager(
                     f"Unexpected systemd state: {state['ActiveState']}/{state['SubState']}.",
                 )
             )
-        if (
-            uninstall
-            and not (state["LoadState"] == "not-found" and state["UnitFileState"] == "")
-            and state["UnitFileState"]
-            not in (
-                "disabled",
-                "static",
-                "not-found",
-                "generated",
-            )
+        if uninstall and state["UnitFileState"] not in (
+            "disabled",
+            "static",
+            "not-found",
+            "generated",
         ):
             fail(f"{label}: disable {unit} before uninstall")
         if (
             validate_trigger
             and unit.startswith("vaultkeep-trigger")
             and state["LoadState"] == "loaded"
+            and (launcher or not per_job_unit)
         ):
-            if unit.startswith("vaultkeep-trigger@"):
-                fragment = Path(state["FragmentPath"])
-                marker = f"# Managed by Vaultkeep: {unit}\n"
-                if (
-                    not fragment.is_absolute()
-                    or fragment.name != unit
-                    or not fragment.is_file()
-                    or not fragment.read_text().startswith(marker)
-                ):
-                    fail(f"{label}: migrate/review effective monitor unit: {unit}")
-                if state.get("DropInPaths"):
-                    fail(f"{label}: monitor overrides require review: {unit}")
-            else:
+            if not per_job_unit:
                 expected = (
                     Layout().monitor if unit == "vaultkeep-trigger.service" else Layout().worker
                 )
@@ -794,8 +787,6 @@ def check_manager(
                     unit == "vaultkeep-trigger.service" and not legacy_trigger
                 ):
                     fail(f"{label}: migrate/review effective unit: {unit}")
-            # A monitor config override is supported. A worker always uses its
-            # frozen request and must keep the shared command without --config.
             check_trigger_command(state, unit, trigger_bin, label, legacy=legacy_trigger)
             expected_type = "oneshot" if unit.startswith("vaultkeep-trigger-exec@") else "simple"
             expected_restart = "on-failure" if expected_type == "simple" else "no"
@@ -839,13 +830,6 @@ def check_manager(
                         f"Worker timeout/lifecycle override requires review: {values}.",
                     )
                 )
-        elif (
-            unit.startswith("vaultkeep@")
-            and unit.endswith(".service")
-            and state["LoadState"] == "loaded"
-        ):
-            if str(Layout().bin) not in state["ExecStart"]:
-                fail(f"{label}: unexpected core service executable: {unit}")
         if launcher and unit.startswith("vaultkeep-trigger@"):
             pair = (state["ActiveState"], state["SubState"])
             if (
@@ -896,7 +880,11 @@ def check_manager(
         )
         for line in files.splitlines():
             fields = line.split()
-            if len(fields) < 2 or fields[1] not in ("disabled", "static", "generated"):
+            if len(fields) < 2:
+                fail(f"{label}: disable/review schedule enablement before uninstall")
+            if fields[1] not in ("disabled", "static", "generated") and not (
+                relevant_unit(fields[0]) and absent_unit(properties(command, fields[0]))
+            ):
                 fail(f"{label}: disable/review schedule enablement before uninstall")
 
     return monitor_pids

@@ -578,7 +578,7 @@ def test_worker_lifecycle_override_is_a_conflict(monkeypatch):
 
 
 @pytest.mark.parametrize("issue", [None, "unmanaged", "override"])
-def test_per_job_monitors_are_checked_without_changing_user_units(tmp_path, monkeypatch, issue):
+def test_inactive_monitors_are_left_alone(tmp_path, monkeypatch, issue):
     unit = "vaultkeep-trigger@app-0123456789abcdef.service"
     fragment = tmp_path / unit
     content = f"# Managed by Vaultkeep: {unit}\n[Service]\n"
@@ -619,21 +619,12 @@ def test_per_job_monitors_are_checked_without_changing_user_units(tmp_path, monk
         }
 
     monkeypatch.setattr(support, "properties", properties)
-    if issue:
-        with pytest.raises(ValueError, match="review"):
-            support.check_manager(
-                ["systemctl", "--user"],
-                "alice",
-                uninstall=False,
-                trigger_bin=Path("/usr/local/bin/vaultkeep"),
-            )
-    else:
-        support.check_manager(
-            ["systemctl", "--user"],
-            "alice",
-            uninstall=False,
-            trigger_bin=Path("/usr/local/bin/vaultkeep"),
-        )
+    support.check_manager(
+        ["systemctl", "--user"],
+        "alice",
+        uninstall=False,
+        trigger_bin=Path("/usr/local/bin/vaultkeep"),
+    )
     assert fragment.read_bytes() == before
 
 

@@ -2,7 +2,7 @@
 
 The [README installation](../README.md#installation),
 [update](../README.md#update-the-application), and
-[uninstall](../README.md#uninstall-the-application) procedures cover standard use.
+[uninstall](../README.md#6-uninstall) procedures cover standard use.
 This reference covers custom layouts, maintenance coordination, and failure recovery.
 Use Debian 13 for current installer operations; Debian 12 installations must remain
 on 0.1.0 and use their installed uninstall script until the OS is upgraded.
@@ -20,7 +20,7 @@ The installer:
 - creates configuration, secrets, state, and temporary directories;
 - installs inactive `.example` job templates;
 - installs and validates the shared systemd service and timer templates;
-- refreshes existing managed job units, validates them, and resumes only previously active timers and monitors;
+- pauses and resumes previously active timers and monitors while preserving job definitions and management records;
 - runs `vaultkeep --version`.
 
 Application code, virtual environments, and installer ownership metadata are consolidated below:
@@ -71,54 +71,28 @@ The installer copies every `examples/*.yaml` file from the release into the root
 
 `install.sh install` and `install.sh update` handle maintenance automatically:
 
-1. Prepare the candidate release in staging and identify managed launchers. Validate
-   existing job configurations against its schema and semantic rules, resolve
-   application users and service accounts/groups, and render existing managed jobs
-   without applying changes. Check `.yaml` files in
-   managed job directories and the original paths and saved parameters referenced
-   by installed timers and monitors, including offline accounts. An exact
-   version/source match uses the verified installed release. Uninstalled templates
-   may await runtime parameter values; their identity and other detectable
-   configuration errors must still be corrected. These checks do not require
-   source or application directories to be available, run hooks, modify job state,
-   or contact application processes.
-2. Record existing root and user timers and Trigger monitors that need pausing and
-   their enablement, including runtime enablement. Identification uses unit
-   definitions and managed-job ownership independently of runtime state. Previous
-   per-job monitor command formats remain supported.
-3. Check backup services, workers, queued backup work, job locks, and foreground
-   commands before stopping any launcher. An identified running monitor or an
-   `activating/auto-restart` loop alone does not block maintenance. An unknown
-   monitor process, an unfinished transition, or unavailable activity evidence
-   causes a safety refusal before schedules change.
-4. Stop running and restarting timers and monitors, acquire the deployment
-   maintenance lock, and repeat the activity checks. Running backup services
-   and workers are never stopped. If work starts during preflight, refuse the
-   operation and resume the recorded launchers.
-5. Hold the deployment maintenance lock, install or repair the release, and refresh
-   existing managed job units using their original YAML paths and parameters.
-   Refreshing units does not enable or start them.
-6. Reload systemd, validate all discovered jobs and runtime readiness for jobs being
-   resumed, then resume previously running or restarting timers and monitors.
-   Previously inactive or failed launchers remain stopped. Enablement and persistent timer
-   timestamps are preserved; a persistent calendar timer may catch up a missed event.
+1. Prepare and verify the candidate release. An exact version and source match can
+   reuse the verified installed release.
+2. Discover timers and Trigger monitors through systemd in the system manager and
+   running or lingering user managers. Record the state and enablement of the active
+   launchers. Missing units and units that are already inactive or failed are left alone.
+3. Check backup services, workers, queued work, runtime locks, and foreground
+   commands. An identified monitor in `activating/auto-restart` can be paused.
+   An unknown monitor process, unfinished transition, or unavailable activity
+   evidence causes a safety refusal.
+4. Stop active and restarting launchers, acquire the deployment maintenance lock,
+   and repeat the activity checks. If work starts during preflight, the installer
+   refuses the operation and resumes the recorded launchers.
+5. Install or repair the release and reload systemd. Resume the recorded launchers
+   that still exist. Enablement and persistent timer timestamps are preserved.
+   A persistent calendar timer may catch up a missed event.
 
-Configuration errors name the absolute YAML path and affected property, for example
-`User 'dutu' does not exist (field: application.user)`. Correct the reported file
-as its owner and retry. Failed or restarting monitors do not hide these errors.
-A failed configuration check leaves units, enablement, job data, and the active
-release unchanged. Unit ownership failures appear under **Launcher identification**;
-they name the account, unit, and failed ownership condition. Protected or uncertain
-activity appears under **Runtime safety checks**. Technical details remain in the
-private `Diagnostics:` log.
-
-This includes running and lingering user managers and jobs in the standard unit
-locations of accounts without a running manager. Stopped user managers remain
-stopped. For custom XDG locations, keep the owning manager running with its XDG
-roots exported during maintenance. Unreachable managers, local unit overrides,
-changed job identities, and standalone Trigger installations require resolution
-before automatic maintenance can proceed. YAML jobs, secrets, recovery evidence,
-wallet applications, and backup archives are preserved. New jobs remain opt-in.
+Install and update can complete with invalid YAML, stale timer registry entries,
+missing unit files, or unavailable backup sources or destinations. Both preserve
+job configurations, generated units, timer registries, secrets, and recovery
+evidence. Stopped user managers stay stopped. A refusal under **Runtime safety
+checks** identifies the affected unit, account, or activity in the report. The
+private `Diagnostics:` log contains the full command output.
 
 Normal Vaultkeep backup, verification, pruning, and service-management commands
 refuse to start while the maintenance lock is held. Source checkouts, older
@@ -126,8 +100,8 @@ versions, custom launchers, and direct Python API calls may not participate in t
 lock. During the first upgrade from an older release, keep manual/custom launchers
 and new user sessions paused; process and job-lock checks remain necessary.
 
-Ordinary failures and handled signals restore deployment artifacts and generated
-job units, then resume the original active launchers if restoration succeeds.
+Ordinary failures and handled signals restore deployment artifacts, then resume
+the original active launchers if restoration succeeds.
 Incomplete restoration leaves schedules paused and retains recovery snapshots.
 A resume failure after successful deployment keeps the installed release and
 reports the private resume journal path. Resolve the reported service problem,
@@ -154,7 +128,7 @@ systemctl --user stop 'vaultkeep-trigger@<yaml-filename>-<path-hash>.service'
 Record active states first and resume those units explicitly with `systemctl start`
 after maintenance. Do not use `schedule disable` for a temporary pause: it changes
 enablement and clears persistent timer timestamps. Let backups and workers finish.
-For removal, follow the additional [uninstall steps](../README.md#uninstall-the-application).
+For removal, follow the additional [uninstall steps](../README.md#6-uninstall).
 
 ## Refresh existing monitor commands
 
@@ -162,12 +136,9 @@ Commands use `schedule` and `schedules` in place of `timer` and `timers`. Update
 saved shell commands or scripts. Put `--user`, `--config`, and `--param` before
 `trigger` or `schedule`; version inspection uses `vaultkeep --version`.
 
-Install and update automatically refresh existing managed per-job monitor commands,
-including monitors installed with the previous option order. Disabled and inactive
-monitors stay disabled or inactive.
-
-After editing a job outside an application update, refresh it explicitly as the
-application owner, using its original YAML path and parameters:
+To refresh a monitor with the previous option order or apply edited job settings,
+run the job command explicitly as the application owner. Use the original YAML
+path and parameters:
 
 ```bash
 job_config=/absolute/path/job.yaml
@@ -211,10 +182,8 @@ The update mode:
 - requires an existing installation and accepts a newer candidate release or an exact version-and-source match for idempotent verification;
 - stages the source and virtual environment as a complete versioned release;
 - validates the executable, example configurations, and systemd units;
-- validates existing job YAML, system identities, and managed-job generation before pausing schedules;
 - atomically switches `/opt/vaultkeep/current` to the new release;
-- refreshes existing managed schedule and monitor units and reloads systemd;
-- validates jobs and resumes only previously active timers/monitors;
+- reloads systemd and resumes previously active timers and monitors;
 - preserves user jobs, secrets, enablement, and persistent timer timestamps;
 - retains the complete preceding release for rollback.
 
@@ -231,7 +200,7 @@ overrides require operator resolution. These checks do not prove arbitrary Pytho
 file integrity.
 
 Failed staging leaves the active release intact. Ordinary failures and handled INT,
-TERM, or HUP signals restore managed deployment artifacts and generated job units,
+TERM, or HUP signals restore managed deployment artifacts,
 then resume original active schedules if restoration succeeds. Failed restoration
 leaves schedules paused for recovery. Apt changes are outside rollback. After power loss or SIGKILL,
 inspect `current`, `install-manifest.json`, retained releases, and `.staging` or
@@ -268,53 +237,10 @@ or retire user units on the operator's behalf.
 
 ## Installer-specific diagnosis
 
-### Configuration validation fails
-
-Both `install` and `update` abort before activation or schedule changes if an existing
-job YAML is missing, unreadable, malformed, or incompatible with the selected
-release's schema, or references a nonexistent application user or required service
-account/group. Installed job generation is also checked before schedules pause, including
-conflicts between disabled configuration and installed schedules or active monitors.
-Disabled jobs are included. Application owners are resolved from each job's execution
-account. Explicit `application.user` is supported only for root execution and must
-name an existing account; remove it from user-mode jobs before updating.
-The report shows the absolute configuration path and a concise explanation with
-its YAML property when available:
-
-```text
-Issue: /home/bisquser/.config/vaultkeep/jobs/bisq-main.yaml
-       User 'missing-user' does not exist (field: application.user).
-Installation aborted. Previous installation preserved.
-```
-
-Execution groups come from the system backup service (`Group=root`) or the owning
-user account's primary group; there is no YAML group property. Errors for these
-requirements identify the group without inventing a configuration property.
-Schema errors include short invalid values when safe to display. Values from
-password settings, commands, environment matches, and parameter selections are
-omitted, as are values that appear to contain credentials. YAML syntax errors
-identify the line and column and the enclosing property when identifiable;
-source excerpts stay in the private `Diagnostics:` log. That log also retains
-full commands, tool output, exceptions, and tracebacks.
-
-Correct each reported file as its owner, then rerun the same installation command.
-For example, an obsolete `trigger.notifications` property must be removed or replaced
-with the supported [notification settings](notifications.md).
-The installer does not migrate, rewrite, or skip invalid jobs. The existing release,
-job files, and schedules remain unchanged on this refusal; prepared staging files
-are cleaned up. Package-manager changes made while preparing dependencies are
-outside deployment rollback.
-
-These checks do not require backup sources or destinations to be available.
-Configuration validation during managed-job refresh and runtime readiness checks
-for schedules being resumed remain in place, including application directory
-ownership. This catches changes made after preflight. Failures after maintenance
-begins use the rollback and resume procedure described above.
-
 The final report distinguishes an abort before activation, successful rollback,
-and incomplete rollback. `Previous installation preserved` is reported only after
+and incomplete rollback. `Previous installation preserved` is reported after
 cleanup or restoration and schedule resumption succeed. Incomplete rollback retains
-recovery snapshots and reports their paths; some schedules may remain paused.
+recovery snapshots and reports their paths. Some schedules may remain paused.
 A fresh-install abort reports that no deployment was activated.
 
 ### Installer candidate fails `--version`
@@ -336,8 +262,8 @@ git ls-files --error-unmatch src/vaultkeep/cli/output.py
 Both commands should succeed. If the file exists locally but is absent from Git,
 include it in the source commit before updating the target host. With a complete
 checkout, repeat `sudo ./install.sh install`. The installer pauses existing
-launchers, refuses active backup work, refreshes managed units, validates jobs, and
-resumes only previously active launchers after success or completed rollback.
+launchers, refuses active backup work, and resumes previously active launchers
+after success or completed rollback.
 
 <a id="installer-reports-inconclusive-unit-properties"></a>
 ### Installer reports unexpected systemd state or a failed property query
@@ -346,17 +272,14 @@ The installer identifies the affected account and unit, then gives the failed
 condition and actual systemd state values. For example:
 
 ```text
-  Configuration validation FAILED (1s)
+  Runtime safety checks   FAILED (1s)
 Issue: User 'bisquser', unit 'vaultkeep-trigger@Bisq_sd0-srv_backups-633490673caaf382.service'
-       Unexpected systemd state: activating/auto-restart.
+       Cannot establish safe monitor activity in activating/auto-restart (ControlPID=42); inspect the unit and wait for its transition to finish.
 Installation aborted. Previous installation preserved.
 ```
 
-The stage includes checks of installed launchers as well as YAML. A systemd-state
-refusal does not mean the YAML is invalid. Inspect the named unit as its owning
-account, resolve the reported state, then retry. Query failures identify missing
-properties or the manager's error. Missing files, access failures, and internal
-failures are reported separately from invalid configuration. Technical details
+Inspect the named unit as its owning account, resolve the reported state, then
+retry. Query failures identify missing properties or the manager's error. Technical details
 remain in the diagnostic transcript. Colors highlight status values.
 Redirected output stays plain text. Set `NO_COLOR=1` or add `--no-color` after the
 install/update/uninstall mode to disable color; `TERM=dumb` also uses plain text.
@@ -383,7 +306,7 @@ the reported condition before retrying.
 
 ## Uninstall unit checklist
 
-Before [uninstalling](../README.md#uninstall-the-application), inventory every affected
+Before [uninstalling](../README.md#6-uninstall), inventory every affected
 account, including accounts without a current login. Prefer `schedule disable` with
 the original YAML identity and parameters, or `trigger disable` with the original
 canonical YAML path. Trigger uses installed metadata even if YAML is missing or
@@ -429,7 +352,7 @@ all work is gone and outcomes have been reviewed. See the cleanup boundaries bel
 
 ## Uninstall boundaries and recovery evidence
 
-[Disable automation and drain work before uninstalling](../README.md#uninstall-the-application),
+[Disable automation and drain work before uninstalling](../README.md#6-uninstall),
 including affected accounts without a current login. The installer refuses active
 work and enabled schedules in running managers; it does not remove user-owned
 links, masks, overrides, or local units. Inspect each user's unit files and remove
@@ -438,7 +361,7 @@ that manager. Preserve unresolved work and [Trigger evidence](trigger/recovery.m
 
 Normal uninstall removes deployment files, the managed command link, shared templates,
 and managed temporary data, while preserving job configuration, secrets, local job
-state, and every backup destination. `--purge` additionally removes managed core
+state, timer registries, and every backup destination. `--purge` additionally removes managed core
 configuration and state (`/etc/vaultkeep` and `/var/lib/vaultkeep` by default).
 It preserves every user's core data and Trigger state, requests, launch records,
 receipts, logs, and recovery blocks. Neither mode removes archives, wallets,

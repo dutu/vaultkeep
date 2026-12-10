@@ -17,8 +17,6 @@ RESTORE_FAILED=0
 UNIT_VALIDATION_DIR=""
 MAINTENANCE_DIR=""
 MAINTENANCE_LOCKED=0
-JOBS_REFRESH_STARTED=0
-MANAGED_JOBS_SUMMARY=""
 
 VK_PREFIX=${VAULTKEEP_INSTALL_PREFIX:-/opt/vaultkeep}
 VK_CONFIG_ROOT=${VAULTKEEP_CONFIG_ROOT:-/etc/vaultkeep}
@@ -40,7 +38,6 @@ VK_JOBS="$VK_CONFIG_ROOT/jobs"
 VK_SECRETS="$VK_CONFIG_ROOT/secrets"
 VK_STATE_JOBS="$VK_VAR_ROOT/jobs"
 VK_TMP="$VK_VAR_ROOT/tmp"
-VK_TIMER_REGISTRY="$VK_VAR_ROOT/systemd-instances.json"
 VK_SERVICE_UNIT="$VK_SYSTEMD_ROOT/vaultkeep@.service"
 VK_TIMER_UNIT="$VK_SYSTEMD_ROOT/vaultkeep@.timer"
 
@@ -253,7 +250,6 @@ installation_result() {
     report_field Version "$version"
     report_field Executable "$VK_BIN_LINK"
     report_field 'Previous release' "$([[ -n "$previous" ]] && echo retained || echo none)"
-    printf '\n%s\n' "$MANAGED_JOBS_SUMMARY" >&3
     printf 'Diagnostics: %s\n' "$INSTALL_LOG" >&3
 }
 
@@ -322,7 +318,7 @@ script_dir() {
 }
 
 SOURCE_DIR=$(script_dir)
-SNAPSHOT_PATHS=("$VK_CURRENT" "$VK_BIN_LINK" "$VK_SERVICE_UNIT" "$VK_TIMER_UNIT" "$VK_MANIFEST" "$VK_TIMER_REGISTRY")
+SNAPSHOT_PATHS=("$VK_CURRENT" "$VK_BIN_LINK" "$VK_SERVICE_UNIT" "$VK_TIMER_UNIT" "$VK_MANIFEST")
 
 preflight_host() {
     if [[ "$VK_TESTING" != 1 ]]; then
@@ -505,14 +501,6 @@ prepare_directories() {
     run install -d -o root -g root -m 0700 "$VK_SECRETS" "$VK_TMP"
 }
 
-prepare_registry() {
-    if [[ "$DRY_RUN" == 0 && ! -f "$VK_TIMER_REGISTRY" ]]; then
-        printf '{}\n' >"$VK_TIMER_REGISTRY"
-        chown root:root "$VK_TIMER_REGISTRY"
-        chmod 0600 "$VK_TIMER_REGISTRY"
-    fi
-}
-
 install_examples() {
     local installed=0
     local example destination
@@ -621,33 +609,14 @@ refuse_active_services() {
 }
 
 maintenance() {
-    python3 "$SOURCE_DIR/scripts/install_maintenance.py" "$1" "$MAINTENANCE_DIR/journal.json" "${@:2}"
-}
-
-check_existing_configurations() {
-    local python=$1
-    PREFLIGHT_REFUSED=1
-    stage_start "Launcher identification"
-    if [[ "$DRY_RUN" == 0 ]]; then
-        python3 "$SOURCE_DIR/scripts/install_maintenance.py" check-launchers "$python"
-    fi
-    stage_start "Configuration validation"
-    if [[ "$DRY_RUN" == 1 ]]; then
-        log "PLAN validate all existing root/user job YAML with the candidate schema before pausing schedules or activation"
-        return
-    fi
-    if python3 "$SOURCE_DIR/scripts/install_maintenance.py" check-configurations "$python"; then
-        return
-    fi
-    FAILED_STAGE=$CURRENT_STAGE
-    return 1
+    python3 "$SOURCE_DIR/scripts/install_maintenance.py" "$1" "$MAINTENANCE_DIR/journal.json"
 }
 
 pause_schedules() {
     if [[ "$DRY_RUN" == 1 ]]; then
-        log "PLAN inventory existing root/user jobs and record launcher states; stop active Vaultkeep timers/monitors"
+        log "PLAN inventory systemd launchers and record active units; stop active Vaultkeep timers/monitors"
         log "PLAN refuse active backups/workers, queued work or held locks after pausing launchers"
-        log "PLAN acquire exclusive deployment maintenance lock; refresh and validate existing jobs"
+        log "PLAN acquire exclusive deployment maintenance lock"
         return
     fi
     MAINTENANCE_DIR=$(mktemp -d "$VK_PREFIX/.maintenance.XXXXXX")
@@ -680,9 +649,6 @@ resume_schedules() {
             error "could not resume all schedules; deployment is retained; resume list: $MAINTENANCE_DIR/journal.json"
             return 1
         }
-        if [[ "${1:-}" == --report ]]; then
-            MANAGED_JOBS_SUMMARY=$(maintenance summary)
-        fi
     fi
     [[ -z "$MAINTENANCE_DIR" ]] || rm -rf "$MAINTENANCE_DIR"
     MAINTENANCE_DIR=""
@@ -761,12 +727,7 @@ rollback_commit() {
     stage_finish FAILED
     if [[ -n "$MAINTENANCE_DIR" || "$ROLLBACK_ACTIVE" == 1 ]]; then
         maintenance_started=1
-        message ERROR "installer transaction failed (exit $status); restoring deployment and job units" >&2
-    fi
-    if [[ -f "$MAINTENANCE_DIR/journal.json" ]]; then
-        # Restore account-owned units independently of candidate package health,
-        # before removing the candidate or reinstating a same-version release.
-        maintenance restore || rollback_failure "managed job units ($MAINTENANCE_DIR/journal.json)"
+        message ERROR "installer transaction failed (exit $status); restoring deployment" >&2
     fi
     if [[ "$ROLLBACK_ACTIVE" == 1 ]]; then
         local index path
@@ -788,7 +749,7 @@ rollback_commit() {
         rm -rf "$UNIT_VALIDATION_DIR" || rollback_failure "$UNIT_VALIDATION_DIR"
     fi
     rm -f "$VK_PREFIX/.current.$$" "${VK_MANIFEST%.json}.tmp" || rollback_failure "temporary deployment links/manifest"
-    if [[ "$ROLLBACK_ACTIVE" == 1 || "$JOBS_REFRESH_STARTED" == 1 ]]; then
+    if [[ "$ROLLBACK_ACTIVE" == 1 ]]; then
         systemctl daemon-reload || rollback_failure "system manager daemon-reload"
         if [[ "$CHECK_USERS" == 1 && "$COMPONENTS" == core,trigger ]]; then
             support reload-users || rollback_failure "running user managers daemon-reload"
@@ -963,11 +924,7 @@ install_or_update() {
         stage_start "Release staging"
         stage_release "$version" "$digest"
     fi
-    if [[ "$rebuild" == 1 ]]; then
-        check_existing_configurations "$STAGED_RELEASE/venv/bin/python"
-    else
-        check_existing_configurations "$active_release/venv/bin/python"
-    fi
+    PREFLIGHT_REFUSED=1
     stage_start "Runtime safety checks"
     if [[ "$DRY_RUN" == 0 ]]; then
         python3 "$SOURCE_DIR/scripts/install_maintenance.py" check-activity
@@ -977,16 +934,13 @@ install_or_update() {
     refuse_active_services
     if [[ "$rebuild" == 0 && "$DRY_RUN" == 0 && "$(support needs-reconciliation "$COMPONENTS")" == 0 ]]; then
         log "Vaultkeep $version verified; no deployment changes required"
-        stage_start "Refresh managed jobs"
-        JOBS_REFRESH_STARTED=1
-        maintenance refresh "$active_release/venv/bin/python"
         daemon_reload
-        maintenance validate
+        maintenance check-paused
         refuse_active_services
         install_examples
         finish_commit_transaction
         stage_start "Resume schedules"
-        resume_schedules --report
+        resume_schedules
         installation_result "$version" "$previous_release"
         return
     fi
@@ -995,7 +949,6 @@ install_or_update() {
     refuse_active_services
     support_or_plan_ownership
     begin_commit_transaction
-    prepare_registry
     stage_start "Release finalization"
     if [[ "$DRY_RUN" == 0 && "$rebuild" == 1 ]]; then
         replace_release_from_staging "$version"
@@ -1005,21 +958,16 @@ install_or_update() {
     stage_start "Release activation"
     install_examples
     write_manifest "$version" "$digest" "$previous_release"
-    if [[ "$DRY_RUN" == 0 ]]; then
-        stage_start "Refresh managed jobs"
-        JOBS_REFRESH_STARTED=1
-        maintenance refresh "$VK_RELEASES/$RELEASE_ID/venv/bin/python"
-    fi
     daemon_reload
     if [[ "$DRY_RUN" == 0 ]]; then
         verify_release "$VK_RELEASES/$RELEASE_ID" "$version"
         support ownership "$SOURCE_DIR" "$COMPONENTS" staging
-        maintenance validate
+        maintenance check-paused
         refuse_active_services
     fi
     finish_commit_transaction
     stage_start "Resume schedules"
-    resume_schedules --report
+    resume_schedules
     installation_result "$version" "$previous_release"
 }
 
@@ -1045,7 +993,7 @@ uninstall_plan() {
             log "  remove legacy $VK_MONITOR_UNIT $VK_TRIGGER_BIN_LINK"
         fi
     fi
-    log "  remove $VK_PREFIX $VK_TMP $VK_TIMER_REGISTRY"
+    log "  remove $VK_PREFIX $VK_TMP"
     if [[ "$PURGE" == 1 ]]; then
         log "  purge $VK_CONFIG_ROOT $VK_VAR_ROOT"
     else
@@ -1080,7 +1028,6 @@ uninstall_vaultkeep() {
     # Reload while the support script is still present (installed uninstall source).
     daemon_reload
     rm -rf "$VK_TMP"
-    rm -f "$VK_TIMER_REGISTRY"
     if [[ "$PURGE" == 1 ]]; then
         rm -rf "$VK_CONFIG_ROOT" "$VK_VAR_ROOT"
     fi

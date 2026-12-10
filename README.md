@@ -422,7 +422,7 @@ sudo ./install.sh update
 vaultkeep --version
 ```
 
-For changed source with the same version, use `install` instead of `update`, including the dry run. Existing managed automation is refreshed automatically; only previously active launchers resume. Validate and inspect affected jobs in their owning scopes.
+For changed source with the same version, use `install` instead of `update`, including the dry run. The installer resumes previously active timers and monitors and preserves their definitions. Job configuration and runtime readiness are checked when you explicitly validate or run a job.
 
 ## 6. Uninstall
 
@@ -434,7 +434,7 @@ sudo /opt/vaultkeep/current/src/install.sh uninstall --dry-run
 sudo /opt/vaultkeep/current/src/install.sh uninstall
 ```
 
-Normal uninstall preserves configuration, secrets, state and backups. To additionally remove managed root configuration/secrets/state, use `uninstall --purge --dry-run` followed by `uninstall --purge` **instead**. Both preserve user data, Trigger evidence, archives, wallets, hooks and Debian dependencies. See [cleanup boundaries](docs/maintenance.md#uninstall-boundaries-and-recovery-evidence).
+Normal uninstall preserves configuration, secrets, job state, timer management records and backups. To additionally remove managed root configuration/secrets/state, use `uninstall --purge --dry-run` followed by `uninstall --purge` **instead**. Both preserve user data, Trigger evidence, archives, wallets, hooks and Debian dependencies. See [cleanup boundaries](docs/maintenance.md#uninstall-boundaries-and-recovery-evidence).
 
 ## Appendix
 
